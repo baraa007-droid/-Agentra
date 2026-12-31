@@ -209,7 +209,12 @@ def extract_docx(raw):
             raise ValueError("docx_expansion_limit")
         if any(i.filename.startswith("/") or ".." in i.filename.split("/") for i in infos):
             raise ValueError("docx_unsafe_path")
+        info = z.getinfo("word/document.xml")
+        if info.file_size > 5_000_000:
+            raise ValueError("docx_xml_too_large")
         xml = z.read("word/document.xml")
+        if b"<!ENTITY" in xml or b"<!DOCTYPE" in xml:
+            raise ValueError("docx_xml_entities_forbidden")
     root = ET.fromstring(xml)
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
     paragraphs = []
@@ -244,7 +249,11 @@ def extract_pdf(raw):
     for m in re.finditer(rb"stream\r?\n(.*?)endstream", raw, re.S):
         stream = m.group(1).rstrip(b"\r\n")
         try:
-            content = zlib.decompress(stream)
+            content = zlib.decompressobj().decompress(stream, 5_000_001)
+            if len(content) > 5_000_000:
+                raise ValueError("pdf_stream_expansion_limit")
+        except ValueError:
+            raise
         except Exception:
             content = stream
         for s in re.finditer(rb"\((?:\\.|[^\\()])*\)\s*Tj", content):
