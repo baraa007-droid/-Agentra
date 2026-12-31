@@ -46,8 +46,8 @@ def main():
         s, d = req("POST", "/api/public/chat", {"tenant_slug": "madina", "name": "سارة",
                    "message": "تنظيف داخلي لسيارة صغيرة بكرة بعد الظهر، كم السعر؟"})
         assert s == 200 and "100" in d["reply"], d
-        conv, quote_id, qver = d["conversation_id"], d["meta"]["quote_id"], d["meta"]["quote_version"]
-        s, d = req("POST", "/api/public/chat", {"tenant_slug": "madina", "conversation_id": conv,
+        conv, conv_token, quote_id, qver = d["conversation_id"], d["conversation_token"], d["meta"]["quote_id"], d["meta"]["quote_version"]
+        s, d = req("POST", "/api/public/chat", {"tenant_slug": "madina", "conversation_id": conv, "conversation_token": conv_token,
                    "message": "الساعة تنتين، بتنزلها لـ90؟"})
         assert s == 200 and "غير محجوز" in d["reply"], d
         approval_id = d["meta"]["approval_id"]
@@ -71,7 +71,7 @@ def main():
 
         # accept before approval must fail
         s, d = req("POST", "/api/public/accept", {"tenant_slug": "madina", "quote_id": quote_id,
-                   "quote_version": qver, "idempotency_key": "early-1"})
+                   "quote_version": qver, "conversation_token": conv_token, "idempotency_key": "early-1"})
         assert s == 409 and d["error"] == "approval_required", (s, d)
         passed.append("no booking before approval")
 
@@ -81,17 +81,17 @@ def main():
         new_q, new_v = d["quote_id"], d["quote_version"]
         # old version acceptance rejected
         s, d2 = req("POST", "/api/public/accept", {"tenant_slug": "madina", "quote_id": new_q,
-                    "quote_version": qver, "idempotency_key": "stale-1"})
+                    "quote_version": qver, "conversation_token": conv_token, "idempotency_key": "stale-1"})
         assert s == 409, (s, d2)
         passed.append("approval bound to version")
 
         # explicit acceptance -> confirmed booking; duplicate replay idempotent
         s, d = req("POST", "/api/public/accept", {"tenant_slug": "madina", "quote_id": new_q,
-                   "quote_version": new_v, "idempotency_key": "sarah-1"})
+                   "quote_version": new_v, "conversation_token": conv_token, "idempotency_key": "sarah-1"})
         assert s == 201 and d["booking"]["amount_minor"] == 9000 and d["booking"]["status"] == "confirmed", d
         bid = d["booking"]["id"]
         s, d = req("POST", "/api/public/accept", {"tenant_slug": "madina", "quote_id": new_q,
-                   "quote_version": new_v, "idempotency_key": "sarah-1"})
+                   "quote_version": new_v, "conversation_token": conv_token, "idempotency_key": "sarah-1"})
         assert s == 200 and d["booking"]["id"] == bid and d["idempotent_replay"], d
         s, rows = req("GET", "/api/bookings", token=owner)
         assert len([r for r in rows if r["id"] == bid]) == 1
@@ -100,9 +100,9 @@ def main():
         # slot conflict: second customer same slot/resource
         s, d = req("POST", "/api/public/chat", {"tenant_slug": "madina", "name": "أحمد",
                    "message": "بدي حجز تنظيف داخلي كم السعر؟"})
-        q2, v2 = d["meta"]["quote_id"], d["meta"]["quote_version"]
+        q2, v2, tok2 = d["meta"]["quote_id"], d["meta"]["quote_version"], d["conversation_token"]
         s, d = req("POST", "/api/public/accept", {"tenant_slug": "madina", "quote_id": q2,
-                   "quote_version": v2, "idempotency_key": "ahmad-1"})
+                   "quote_version": v2, "conversation_token": tok2, "idempotency_key": "ahmad-1"})
         assert s == 409 and d["error"] == "SLOT_CONFLICT" and d["alternatives"], (s, d)
         passed.append("slot conflict prevented with alternatives")
 
@@ -110,8 +110,8 @@ def main():
         import sqlite3
         s, d = req("POST", "/api/public/chat", {"tenant_slug": "madina", "name": "منى",
                    "message": "تنظيف داخلي كم السعر؟"})
-        conv3 = d["conversation_id"]
-        s, d = req("POST", "/api/public/chat", {"tenant_slug": "madina", "conversation_id": conv3,
+        conv3, tok3 = d["conversation_id"], d["conversation_token"]
+        s, d = req("POST", "/api/public/chat", {"tenant_slug": "madina", "conversation_id": conv3, "conversation_token": tok3,
                    "message": "بتنزلها لـ80 خصم؟"})
         aid3 = d["meta"]["approval_id"]
         conn = sqlite3.connect(db)
@@ -123,7 +123,7 @@ def main():
         # human takeover stops agent replies
         s, _ = req("POST", f"/api/conversations/{conv}/takeover", {}, staff)
         assert s == 200
-        s, d = req("POST", "/api/public/chat", {"tenant_slug": "madina", "conversation_id": conv, "message": "مرحبا"})
+        s, d = req("POST", "/api/public/chat", {"tenant_slug": "madina", "conversation_id": conv, "conversation_token": conv_token, "message": "مرحبا"})
         assert d["reply"] is None, d
         passed.append("human takeover pauses agent")
 
