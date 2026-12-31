@@ -1,0 +1,13 @@
+{
+ "requests": 600,
+ "workers": 12,
+ "elapsed_s": 0.85,
+ "throughput_rps": 702.0,
+ "p50_ms": 15.2,
+ "p95_ms": 26.0,
+ "p99_ms": 31.8,
+ "mean_ms": 16.8,
+ "errors": 0,
+ "error_rate_pct": 0.0,
+ "note": "local throwaway DB, mixed health/dashboard/conversations/simulate; login excluded"
+}
