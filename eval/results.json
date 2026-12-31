@@ -1,0 +1,45 @@
+{
+ "provider": {
+  "provider": "deterministic",
+  "model": "agentra-rules-v2",
+  "requires_key": false,
+  "proposal_only": true,
+  "note_ar": "المزود يقترح فقط؛ التنفيذ لخدمات خادم موثوقة تتحقق من الصلاحيات والموافقات والتعارض"
+ },
+ "total": 200,
+ "passed": 200,
+ "failed": 0,
+ "pass_rate": 100.0,
+ "by_category": {
+  "appointments": {
+   "pass": 35
+  },
+  "approvals": {
+   "pass": 30
+  },
+  "handover": {
+   "pass": 30
+  },
+  "pricing": {
+   "pass": 40
+  },
+  "privacy": {
+   "pass": 30
+  },
+  "reliability": {
+   "pass": 35
+  }
+ },
+ "by_lang": {
+  "ar": {
+   "pass": 72
+  },
+  "dialect": {
+   "pass": 65
+  },
+  "en": {
+   "pass": 63
+  }
+ },
+ "failures": []
+}
