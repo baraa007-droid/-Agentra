@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agentra — لوحة الشركة</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,"Segoe UI",Tahoma;background:#f4f1ea;color:#14213d}
+header{display:flex;justify-content:space-between;align-items:center;padding:16px 24px;background:#fff;border-bottom:1px solid #e3ded2;flex-wrap:wrap;gap:8px}
+.logo{font-size:26px;font-weight:900}.logo span{color:#0f766e}
+nav{display:flex;gap:6px;flex-wrap:wrap;padding:12px 24px}
+button{border:1px solid #d8d2c4;background:#fff;padding:9px 14px;border-radius:99px;cursor:pointer;font:inherit}
+button.on{background:#14213d;color:#fff}button.primary{background:#0f766e;color:#fff;border:0}button.danger{color:#b42318}
+main{padding:0 24px 40px;max-width:1200px;margin:auto}
+.card{background:#fff;border:1px solid #e3ded2;border-radius:18px;padding:18px;margin:12px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+.num{font-size:34px;font-weight:900}.muted{color:#667085}.pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#e6f4f1;color:#0f766e;font-size:12px}
+.warn{background:#fff3cd;color:#92400e}.err{background:#fee4e2;color:#b42318;padding:12px;border-radius:12px}
+input,textarea,select{padding:10px;border:1px solid #d8d2c4;border-radius:10px;font:inherit;width:100%;margin:4px 0}
+table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #eee;text-align:right}
+.msg{padding:11px 15px;border-radius:16px;margin:8px 0;max-width:85%}.customer{background:#e6f4f1}.agent{background:#eef2ff;margin-right:auto}.staff{background:#fff3cd}
+#offline{display:none;background:#b42318;color:#fff;padding:10px;text-align:center}
+.cal{display:grid;grid-template-columns:repeat(7,1fr);gap:8px}.day{background:#faf8f2;border:1px solid #e7e1d3;border-radius:14px;padding:10px;min-height:130px}
+.ev{border-radius:10px;padding:7px;margin:6px 0;background:#e6f4f1;font-size:13px}.ev.cancelled{background:#fee4e2;text-decoration:line-through}.ev.completed{background:#eef2ff}
+@media(max-width:900px){.cal{grid-template-columns:repeat(2,1fr)}}
+:focus-visible{outline:3px solid #0f766e;outline-offset:2px}
+@media(max-width:700px){main,nav{padding-left:12px;padding-right:12px}}
+</style></head><body>
+<div id="offline">انقطع الاتصال — البيانات المعروضة قديمة، أعد المحاولة عند عودة الشبكة</div>
+<header><div class="logo">Agentra<span>.</span></div><div id="who" class="muted"></div>
+<div><button onclick="toggleLang()">EN / عربي</button> <button onclick="logout()">تسجيل خروج</button></div></header>
+<nav id="nav"></nav><main id="main"><p>جارٍ التحميل…</p></main>
+<script>
+let token=localStorage.getItem('agentra_token'),lang='ar',chatConv=null,lastQuote=null,calOffset=0;
+const $=s=>document.querySelector(s);
+window.addEventListener('offline',()=>$('#offline').style.display='block');
+window.addEventListener('online',()=>$('#offline').style.display='none');
+function toggleLang(){lang=lang=='ar'?'en':'ar';document.documentElement.lang=lang;document.documentElement.dir=lang=='ar'?'rtl':'ltr';render()}
+function logout(){localStorage.removeItem('agentra_token');token=null;render()}
+async function api(path,opts={}){let r;try{r=await fetch(path,{method:opts.method||'GET',headers:{'Content-Type':'application/json',Authorization:'Bearer '+(token||'')},body:opts.body?JSON.stringify(opts.body):undefined})}catch(e){throw{message_ar:'تعذر الاتصال بالخادم'}}
+let d=await r.json().catch(()=>({}));if(!r.ok)throw d;return d}
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const views={
+'اللوحة':async()=>{let d=await api('/api/dashboard');return `<div class="grid">
+${[['طلبات مؤهلة',d.qualified_requests],['حجوزات مؤكدة',d.confirmed_bookings],['زيارات مكتملة',d.completed_visits],['موافقات معلقة',d.pending_approvals],['محادثات مفتوحة',d.open_conversations],['متابعات مفتوحة',d.open_followups],['نجاح الأعمال /100',d.business_success_per_100]].map(x=>`<div class="card"><div class="muted">${x[0]}</div><div class="num">${x[1]}</div></div>`).join('')}</div>
+<div class="card muted">${esc(d.definitions_ar)} الأرقام محسوبة من قاعدة البيانات مباشرة.</div>`},
+'المحادثات':async()=>{let rows=await api('/api/conversations');if(!rows.length)return empty('لا محادثات بعد — جرّب محادثة العميل');
+return rows.map(c=>`<div class="card"><b>${esc(c.customer_name)}</b> <span class="pill ${c.owner_type=='human'?'warn':''}">${c.owner_type=='human'?'موظف بشري':'وكيل آلي'}</span>
+<p class="muted">${esc(c.last_message||'')}</p><button onclick="openConv(${c.id})">فتح</button> <button onclick="takeover(${c.id})">استلام بشري</button><div id="conv${c.id}"></div></div>`).join('')},
+'الموافقات':async()=>{let rows=await api('/api/approvals');if(!rows.length)return empty('لا طلبات موافقة');
+return rows.map(a=>`<div class="card"><b>خصم ${esc(a.customer_name)}</b> من ${a.total_minor/100} إلى ${a.requested_total_minor/100} ${esc(a.currency)}
+<span class="pill ${a.status=='pending'?'warn':''}">${esc(a.status)}</span><p class="muted">نسخة العرض v${a.quote_version} · تنتهي ${esc(a.expires_at)}</p>
+${a.status=='pending'?`<button class="primary" onclick="decide(${a.id},'approve')">اعتماد</button> <button class="danger" onclick="decide(${a.id},'reject')">رفض</button>`:''}</div>`).join('')},
+'الحجوزات':async()=>{let rows=await api('/api/bookings');if(!rows.length)return empty('لا حجوزات مؤكدة بعد');
+return `<div class="card"><table><tr><th>رقم</th><th>العميل</th><th>المورد</th><th>البداية</th><th>المبلغ</th><th>الحالة</th></tr>
+${rows.map(b=>`<tr><td>B-${b.id}</td><td>${esc(b.customer_name)}</td><td>${esc(b.resource_name)}</td><td>${esc(b.start_at)}</td><td>${b.amount_minor/100} ${esc(b.currency)}</td><td><span class="pill">${esc(b.status)}</span></td></tr>`).join('')}</table></div>`},
+'العملاء والفرص':async()=>{let c=await api('/api/customers'),o=await api('/api/opportunities');
+return `<div class="card"><h3>العملاء</h3>${c.length?c.map(x=>`<p>${esc(x.name)} — ${esc(x.phone||'')}</p>`).join(''):empty('لا عملاء')}</div>
+<div class="card"><h3>الفرص</h3>${o.length?o.map(x=>`<p>${esc(x.title)} · ${esc(x.customer_name)} <span class="pill">${esc(x.stage)}</span></p>`).join(''):empty('لا فرص')}</div>`},
+'الوكلاء والمعرفة':async()=>{let a=await api('/api/agents'),k=await api('/api/kb');
+return a.map(x=>`<div class="card"><b>${esc(x.name)}</b><p class="muted">الأدوات: ${esc(x.tools)}<br>الحدود: ${esc(x.limits)}<br>التصعيد: ${esc(x.escalation)}</p></div>`).join('')+
+`<div class="card"><h3>محاكي الوكيل (بلا إرسال حقيقي)</h3><input id="sim" placeholder="مثال: كم سعر التنظيف الداخلي؟"><button class="primary" onclick="simulate()">اختبار</button><div id="simout"></div></div>
+<div class="card"><h3>قاعدة المعرفة</h3>${k.map(x=>`<p><b>${esc(x.title)}</b> <span class="pill">${esc(x.status)}</span><br><span class="muted">${esc(x.content)}</span></p>`).join('')}
+<input id="kbt" placeholder="عنوان مصدر جديد"><textarea id="kbc" placeholder="المحتوى"></textarea><button onclick="addKb()">حفظ كمسودة</button>
+<h3>رفع ملف معرفة نصي (.txt/.md حتى 32KB)</h3><input id="kbfile" type="file" accept=".txt,.md,text/plain,text/markdown">
+<button onclick="uploadKb()">رفع كمسودة مفهرسة</button><div id="kbout"></div>
+<h3>بحث المعرفة المنشورة</h3><input id="kbq" placeholder="مثال: إلغاء"><button onclick="searchKb()">بحث</button><div id="kbres"></div></div>`},
+'الخدمات والأسعار':async()=>{let s=await api('/api/services');
+return `<div class="card">${s.map(x=>`<p><b>${esc(x.name)}</b> — ${x.amount_minor/100} ${esc(x.currency)} · ${x.duration_min} دقيقة + ${x.buffer_min} تجهيز</p>`).join('')}</div>
+<div class="card"><h3>خدمة جديدة</h3><input id="svn" placeholder="الاسم"><input id="svp" type="number" placeholder="السعر بالشيكل"><button class="primary" onclick="addService()">إضافة</button></div>`},
+'الدعم والمتابعات':async()=>{let t=await api('/api/tickets'),f=await api('/api/followups');
+return `<div class="card"><h3>تذاكر الدعم</h3>${t.length?t.map(x=>`<p>${esc(x.subject)} · ${esc(x.customer_name||'')} <span class="pill">${esc(x.status)}</span></p>`).join(''):empty('لا تذاكر')}</div>
+<div class="card"><h3>المتابعات</h3>${f.length?f.map(x=>`<p>${esc(x.title)} · ${esc(x.due_at)} <span class="pill">${esc(x.status)}</span></p>`).join(''):empty('لا متابعات')}</div>`},
+'التقارير والتدقيق':async()=>{let r=await api('/api/reports');let a=[];try{a=await api('/api/audit')}catch(e){}
+return `<div class="card"><h3>التقارير</h3><pre>${esc(JSON.stringify(r,null,1))}</pre></div>
+<div class="card"><h3>سجل التدقيق</h3>${a.length?a.slice(0,30).map(x=>`<p>${esc(x.created_at)} · ${esc(x.actor)} · ${esc(x.action)} · ${esc(x.entity)}#${x.entity_id}</p>`).join(''):empty('لا صلاحية أو لا سجلات')}</div>`},
+'الإعدادات':async()=>{let s=await api('/api/settings');
+return `<div class="card"><h3>${esc(s.tenant.name)}</h3><p class="muted">المنطقة الزمنية: ${esc(s.tenant.timezone)} · العملة: ${esc(s.tenant.currency)}</p>
+<p>الفروع: ${s.branches.map(b=>esc(b.name)).join('، ')} · الموارد: ${s.resources.map(b=>esc(b.name)).join('، ')}</p>
+<h3>الفريق والصلاحيات</h3>${s.team.map(u=>`<p>${esc(u.name)} — ${esc(u.email)} <span class="pill">${esc(u.role)}</span></p>`).join('')}</div>`},
+'واتساب اختباري F15':async()=>{let e=await api('/api/whatsapp/events'),a=await api('/api/ai/status');
+return `<div class="card"><h3>محاكاة واتساب — بلا حساب حقيقي وبلا إرسال خارجي</h3>
+<p class="muted">مزود AI: ${esc(a.provider)} / ${esc(a.model)} · بلا مفاتيح · اقتراح فقط والتنفيذ للخادم</p>
+<input id="waid" value="970599000111"><input id="wamsg" placeholder="رسالة واردة تجريبية: بكم التنظيف؟">
+<button class="primary" onclick="waInbound()">محاكاة رسالة واردة</button>
+<button onclick="waSend()">إرسال صادر تجريبي</button><div id="waout"></div></div>
+<div class="card"><h3>أحداث القناة</h3>${e.length?e.slice(0,30).map(x=>`<p>${esc(x.direction)} · ${esc(x.wa_id)} · ${esc(x.body)} <span class="pill ${x.status=='pending_verification'?'warn':''}">${esc(x.status)}</span></p>`).join(''):empty('لا أحداث بعد')}</div>`},
+'التقويم':async()=>{let from=new Date(Date.now()+calOffset*7*864e5);from.setHours(0,0,0,0);
+let to=new Date(from.getTime()+7*864e5);let d=await api(`/api/calendar?from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(to.toISOString())}`);
+let days=[...Array(7)].map((_,i)=>{let day=new Date(from.getTime()+i*864e5);let ev=d.events.filter(e=>new Date(e.start_at).toDateString()==day.toDateString());
+return `<div class="day"><b>${day.toLocaleDateString('ar',{weekday:'short',day:'numeric',month:'short'})}</b>
+${ev.length?ev.map(e=>`<div class="ev ${esc(e.status)}">${new Date(e.start_at).toLocaleTimeString('ar',{hour:'2-digit',minute:'2-digit'})} · ${esc(e.customer_name)}<br>${esc(e.resource_name)} · B-${e.id} · ${esc(e.status)}</div>`).join(''):'<p class="muted">لا حجوزات</p>'}</div>`}).join('');
+return `<div class="card"><button onclick="calOffset--;render()">الأسبوع السابق</button> <button onclick="calOffset=0;render()">هذا الأسبوع</button> <button onclick="calOffset++;render()">الأسبوع التالي</button>
+<p class="muted">تقويم بصري من حجوزات شركتك فقط. التعديل/الإلغاء بسياسة ساعتين وإثبات ملكية للعميل.</p><div class="cal">${days}</div></div>`},
+'الطلبات والفواتير':async()=>{let o=await api('/api/orders'),inv=await api('/api/invoices'),c=await api('/api/customers');
+return `<div class="card"><h3>طلب مسودة داخلي — لا دفع حقيقي</h3>
+<select id="ordc">${c.map(x=>`<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select>
+<input id="ordd" placeholder="وصف البند" value="خدمة"><input id="ordp" type="number" placeholder="السعر بالشيكل">
+<button class="primary" onclick="addOrder()">إنشاء مسودة (الإجمالي من الخادم)</button></div>
+<div class="card"><h3>الطلبات</h3>${o.length?o.map(x=>`<p>#${x.id} ${esc(x.customer_name)} — ${x.total_minor/100} ${esc(x.currency)} <span class="pill">${esc(x.status)}</span>
+${x.status=='draft'?`<button onclick="reviewOrder(${x.id},'approve')">اعتماد وإنشاء فاتورة مسودة</button> <button class="danger" onclick="reviewOrder(${x.id},'reject')">رفض</button>`:''}</p>`).join(''):empty('لا طلبات')}</div>
+<div class="card"><h3>فواتير مسودة داخلية — لم يحصّل شيء</h3>${inv.length?inv.map(x=>`<p>${esc(x.number)} ${esc(x.customer_name)} — ${x.total_minor/100} ${esc(x.currency)} <span class="pill">${esc(x.status)} / ${esc(x.payment_status)}</span>
+${x.status=='draft_internal'?`<button onclick="reviewInvoice(${x.id})">مراجعة بشرية</button>`:''}</p>`).join(''):empty('لا فواتير')}</div>`},
+'التسويق':async()=>{let rows=await api('/api/campaigns');
+return `<div class="card"><h3>حملة مسودة — لا إرسال حقيقي</h3><input id="campn" placeholder="اسم الحملة">
+<select id="camps"><option value="consent_customers">عملاء بإذن مراسلة</option><option value="booked_customers">عملاء حجزوا وبإذن</option><option value="all_customers">كل العملاء (بلا إذن يستبعدون)</option></select>
+<textarea id="campm" placeholder="نص الرسالة"></textarea><button class="primary" onclick="addCampaign()">حفظ مسودة وفحص الشريحة</button></div>
+<div class="card">${rows.length?rows.map(x=>`<p><b>${esc(x.name)}</b> <span class="pill">${esc(x.status)}</span> مؤهل ${x.eligible_count} · مستبعد بلا إذن ${x.excluded_count}
+${x.status=='draft'?`<button onclick="reviewCampaign(${x.id})">اعتماد بشري</button>`:''}
+${x.status=='approved_draft'?`<button onclick="simulateCampaign(${x.id})">محاكاة إرسال (لا يرسل)</button>`:''}</p>`).join(''):empty('لا حملات')}</div>`},
+'الشركة والفريق':async()=>{let b=await api('/api/branches'),r=await api('/api/resources'),m=await api('/api/members');
+return `<div class="card"><h3>الفروع</h3>${b.map(x=>`<p>${esc(x.name)} · ${esc(x.timezone)}</p>`).join('')}
+<input id="brn" placeholder="فرع جديد"><button onclick="addBranch()">إضافة فرع</button></div>
+<div class="card"><h3>الموارد</h3>${r.map(x=>`<p>${esc(x.name)} · فرع ${x.branch_id}</p>`).join('')}
+<input id="resn" placeholder="مورد جديد"><button onclick="addResource(${b[0]?b[0].id:0})">إضافة لأول فرع</button></div>
+<div class="card"><h3>الأعضاء والصلاحيات</h3>${m.map(x=>`<p>${esc(x.name)} — ${esc(x.email)} <span class="pill">${esc(x.role)}</span></p>`).join('')}
+<input id="memn" placeholder="اسم عضو"><input id="meme" placeholder="بريد العضو"><input id="memp" type="password" placeholder="كلمة سر مؤقتة 8+">
+<select id="memr"><option value="staff">موظف</option><option value="branch_manager">مدير فرع</option><option value="knowledge_editor">محرر معرفة</option><option value="auditor">مدقق</option></select>
+<button class="primary" onclick="addMember()">إضافة عضو (مالك فقط)</button></div>`},
+'الاشتراك والحصص':async()=>{let d=await api('/api/subscription');
+return `<div class="card"><h3>${esc(d.subscription.plan)} — ${esc(d.subscription.status)}</h3><p class="muted">${esc(d.note_ar)}</p>
+${d.alerts.map(a=>`<p class="pill warn">${esc(a.message_ar)}</p>`).join('')}
+<table><tr><th>الحصة</th><th>المستخدم</th><th>الحد</th><th>النسبة</th><th>الحالة</th></tr>
+${Object.entries(d.usage).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${v.used}</td><td>${v.limit}</td><td>${v.percent}%</td><td><span class="pill ${v.state!='ok'?'warn':''}">${esc(v.state)}</span></td></tr>`).join('')}</table></div>`},
+'التوصيات':async()=>{let rows=await api('/api/recommendations');
+return `<div class="card"><h3>تحليلات داخلية قابلة للمراجعة — لا نشر تلقائي</h3>
+<button class="primary" onclick="genRecs()">توليد من بيانات الشركة</button></div>
+<div class="card">${rows.length?rows.map(x=>`<p><b>${esc(x.title)}</b> <span class="pill">${esc(x.status)}</span><br><span class="muted">${esc(x.detail)} · دليل: ${esc(x.evidence)}</span>
+${x.status=='draft'?`<br><button onclick="reviewRec(${x.id},'approve')">اعتماد داخلي</button> <button class="danger" onclick="reviewRec(${x.id},'reject')">رفض</button>`:''}</p>`).join(''):empty('لا توصيات بعد')}</div>`},
+'محادثة العميل':async()=>`<div class="card"><h3>موقع الشركة — محادثة العميلة سارة (تجربة حقيقية على البيانات)</h3>
+<input id="cname" value="سارة"><div id="chatlog"></div>
+<input id="cmsg" placeholder="مثال: تنظيف داخلي لسيارة صغيرة بكرة بعد الظهر، كم السعر؟">
+<button class="primary" onclick="sendChat()">إرسال</button>
+<button onclick="quickChat('الساعة تنتين، بتنزلها لـ90؟')">طلب خصم 90</button>
+<button onclick="acceptQuote()">أؤكد الحجز صراحة</button>
+<p class="muted">لا يثبت الحجز إلا بعد قبول صريح وتأكيد الخادم. عند نتيجة غير معروفة تظهر حالة «قيد التحقق» ولا يكرر الإجراء.</p></div>`};
+function empty(t){return `<div class="card muted">${t}</div>`}
+let current='اللوحة';
+async function render(){
+ if(!token){$('#nav').innerHTML='';$('#who').textContent='';
+  $('#main').innerHTML=`<div class="card" style="max-width:440px;margin:40px auto"><h2>تسجيل الدخول</h2>
+  <input id="email" value="owner@agentra.local"><input id="pw" type="password" value="owner123">
+  <button class="primary" onclick="login()">دخول</button><div id="lerr"></div>
+  <p class="muted">حسابات تجريبية: owner / manager / staff / auditor @agentra.local — كلمات السر في README</p>
+  <hr><h3>إنشاء شركة جديدة (إعداد ذاتي معزول)</h3>
+  <input id="obname" placeholder="اسم الشركة"><input id="obslug" placeholder="معرف إنجليزي مثل my-company">
+  <input id="obemail" placeholder="بريد المالك"><input id="obpw" type="password" placeholder="كلمة سر 8+">
+  <button onclick="onboard()">إنشاء شركتي</button><div id="oberr"></div></div>`;return}
+ try{let me=await api('/api/me');$('#who').textContent=me.tenant.name+' · '+me.user.name+' ('+me.user.role+')'}catch(e){logout();return}
+ $('#nav').innerHTML=Object.keys(views).map(v=>`<button class="${v==current?'on':''}" onclick="go('${v}')">${v}</button>`).join('');
+ $('#main').innerHTML='<p>جارٍ التحميل…</p>';
+ try{$('#main').innerHTML=await views[current]()}catch(e){$('#main').innerHTML=`<div class="err">${esc(e.message_ar||'حدث خطأ')} <button onclick="render()">إعادة المحاولة</button></div>`}
+}
+function go(v){current=v;render()}
+async function login(){try{let d=await api('/api/login',{method:'POST',body:{email:$('#email').value,password:$('#pw').value}});token=d.token;localStorage.setItem('agentra_token',token);render()}catch(e){$('#lerr').innerHTML=`<div class="err">${esc(e.message_ar||'فشل الدخول')}</div>`}}
+async function openConv(id){let d=await api('/api/conversations/'+id);$('#conv'+id).innerHTML=d.messages.map(m=>`<div class="msg ${esc(m.sender)}">${esc(m.body)}</div>`).join('')+
+`<input id="reply${id}" placeholder="رد الموظف"><button onclick="reply(${id})">إرسال الرد</button>`}
+async function takeover(id){try{await api(`/api/conversations/${id}/takeover`,{method:'POST',body:{}});render()}catch(e){alert(e.message_ar)}}
+async function reply(id){await api(`/api/conversations/${id}/reply`,{method:'POST',body:{body:$('#reply'+id).value}});openConv(id)}
+async function decide(id,decision){try{let d=await api(`/api/approvals/${id}/decision`,{method:'POST',body:{decision,reason:''}});
+if(d.quote_id)lastQuote={quote_id:d.quote_id,quote_version:d.quote_version};render()}catch(e){alert(e.message_ar||'تعذر القرار')}}
+async function simulate(){let d=await api('/api/agents/simulate',{method:'POST',body:{message:$('#sim').value}});
+$('#simout').innerHTML=`<div class="msg agent">${esc(d.reply)}</div><p class="muted">${esc(d.note_ar)}</p>`}
+async function addKb(){await api('/api/kb',{method:'POST',body:{title:$('#kbt').value,content:$('#kbc').value}});render()}
+async function addService(){await api('/api/services',{method:'POST',body:{name:$('#svn').value,amount_minor:Math.round(+$('#svp').value*100)}});render()}
+async function sendChat(msg){let text=msg||$('#cmsg').value;let log=$('#chatlog');
+log.innerHTML+=`<div class="msg customer">${esc(text)}</div>`;
+try{let d=await api('/api/public/chat',{method:'POST',body:{tenant_slug:'madina',name:$('#cname').value,conversation_id:chatConv,message:text}});
+chatConv=d.conversation_id;if(d.meta&&d.meta.quote_id)lastQuote={quote_id:d.meta.quote_id,quote_version:d.meta.quote_version};
+log.innerHTML+=d.reply?`<div class="msg agent">${esc(d.reply)}</div>`:`<p class="muted">${esc(d.note_ar||'')}</p>`}catch(e){log.innerHTML+=`<div class="err">${esc(e.message_ar||'خطأ')}</div>`}}
+function quickChat(t){sendChat(t)}
+async function waInbound(){let r=await fetch('/api/whatsapp/webhook',{method:'POST',headers:{'Content-Type':'application/json','X-Agentra-Simulator':'1'},
+body:JSON.stringify({tenant_slug:'madina',event_id:'web-'+Date.now(),from:$('#waid').value,name:'عميل تجريبي',text:$('#wamsg').value,consent:true})});
+let d=await r.json();$('#waout').innerHTML=`<div class="msg agent">${esc(d.reply||d.message_ar||'')}</div><p class="muted">${esc(d.note_ar||'')} · الحالة: ${esc(d.outbound_status||'')}</p>`}
+async function waSend(){try{let d=await api('/api/whatsapp/send',{method:'POST',body:{wa_id:$('#waid').value,body:'تذكير تجريبي بموعدك'}});
+$('#waout').innerHTML=`<p class="muted">${esc(d.note_ar)} · ${esc(d.status)}</p>`}catch(e){$('#waout').innerHTML=`<div class="err">${esc(e.message_ar||'تعذر')}</div>`}}
+async function acceptQuote(){let log=$('#chatlog');if(!lastQuote){log.innerHTML+='<div class="err">لا عرض حالي لقبوله</div>';return}
+try{let d=await api('/api/public/accept',{method:'POST',body:{tenant_slug:'madina',...lastQuote,idempotency_key:'web-'+chatConv+'-'+lastQuote.quote_version}});
+log.innerHTML+=`<div class="msg agent">${esc(d.message_ar||'تم التأكيد')}</div>`}
+catch(e){log.innerHTML+=`<div class="err">${esc(e.message_ar||'تعذر التأكيد — قيد التحقق، لا تكرر الإجراء')}</div>`}}
+async function onboard(){try{let d=await api('/api/public/onboard',{method:'POST',body:{company_name:$('#obname').value,slug:$('#obslug').value,email:$('#obemail').value,password:$('#obpw').value}});
+token=d.token;localStorage.setItem('agentra_token',token);render()}catch(e){$('#oberr').innerHTML=`<div class="err">${esc(e.message_ar||'تعذر الإنشاء')}</div>`}}
+async function uploadKb(){let f=$('#kbfile').files[0];if(!f){alert('اختر ملفاً نصياً');return}
+if(!/\.(txt|md)$/i.test(f.name)||f.size>32768){alert('يسمح .txt/.md حتى 32KB فقط');return}
+try{let text=await f.text();let d=await api('/api/kb/upload',{method:'POST',body:{filename:f.name,content_type:f.type||'text/plain',content_text:text}});
+$('#kbout').innerHTML=`<p class="muted">${esc(d.note_ar)} · مقاطع مفهرسة: ${d.chunks} · مسودة #${d.source.id}
+<button onclick="publishKb(${d.source.id})">نشر بشري</button></p>`}catch(e){alert(e.message_ar||'تعذر الرفع')}}
+async function publishKb(id){await api(`/api/kb/${id}/publish`,{method:'POST',body:{}});render()}
+async function searchKb(){let d=await api('/api/kb/search?q='+encodeURIComponent($('#kbq').value));
+$('#kbres').innerHTML=d.results.length?d.results.map(x=>`<p><b>${esc(x.title)}</b><br>${esc(x.content)}</p>`).join(''):empty('لا نتائج منشورة')}
+async function addOrder(){try{await api('/api/orders',{method:'POST',body:{customer_id:+$('#ordc').value,items:[{description:$('#ordd').value,qty:1,unit_minor:Math.round(+$('#ordp').value*100)}]}});render()}catch(e){alert(e.message_ar)}}
+async function reviewOrder(id,decision){await api(`/api/orders/${id}/review`,{method:'POST',body:{decision}});render()}
+async function reviewInvoice(id){await api(`/api/invoices/${id}/review`,{method:'POST',body:{decision:'approve'}});render()}
+async function addCampaign(){try{await api('/api/campaigns',{method:'POST',body:{name:$('#campn').value,segment:$('#camps').value,message:$('#campm').value}});render()}catch(e){alert(e.message_ar)}}
+async function reviewCampaign(id){await api(`/api/campaigns/${id}/review`,{method:'POST',body:{decision:'approve'}});render()}
+async function simulateCampaign(id){let d=await api(`/api/campaigns/${id}/simulate-send`,{method:'POST',body:{}});alert(d.note_ar);render()}
+async function addBranch(){await api('/api/branches',{method:'POST',body:{name:$('#brn').value}});render()}
+async function addResource(branch_id){await api('/api/resources',{method:'POST',body:{branch_id,name:$('#resn').value}});render()}
+async function addMember(){try{await api('/api/members',{method:'POST',body:{name:$('#memn').value,email:$('#meme').value,password:$('#memp').value,role:$('#memr').value}});render()}catch(e){alert(e.message_ar)}}
+async function genRecs(){await api('/api/recommendations/generate',{method:'POST',body:{}});render()}
+async function reviewRec(id,decision){await api(`/api/recommendations/${id}/review`,{method:'POST',body:{decision}});render()}
+render();
+</script></body></html>
