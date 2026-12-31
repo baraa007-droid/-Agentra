@@ -30,7 +30,7 @@ def book(name, phone, key):
                "message": "تنظيف داخلي كم السعر؟"})
     assert s == 200, d
     s, d = req("POST", "/api/public/accept", {"tenant_slug": "madina", "quote_id": d["meta"]["quote_id"],
-               "quote_version": d["meta"]["quote_version"], "idempotency_key": key})
+               "quote_version": d["meta"]["quote_version"], "conversation_token": d["conversation_token"], "idempotency_key": key})
     return s, d
 
 def main():
@@ -164,23 +164,23 @@ def main():
 
         # ---- F19 onboarding / branches / members ----
         s, d = req("POST", "/api/public/onboard", {"company_name": "شركة الاختبار", "slug": "test-co",
-                   "email": "boss@test.local", "password": "password123", "owner_name": "المدير",
+                   "email": "boss@test.local", "password": "password123456", "owner_name": "المدير",
                    "branch_name": "فرع أ", "resource_name": "R-1", "service_name": "خدمة", "amount_minor": 5000})
         assert s == 201 and d["tenant"]["slug"] == "test-co", d
         new_owner = d["token"]
         s, rows = req("GET", "/api/bookings", token=new_owner)
         assert rows == []  # isolated from madina
         s, d = req("POST", "/api/public/onboard", {"company_name": "x", "slug": "test-co",
-                   "email": "other@test.local", "password": "password123"})
+                   "email": "other@test.local", "password": "password123456"})
         assert s == 409
         s, d = req("POST", "/api/branches", {"name": "فرع ب"}, new_owner)
         assert s == 201, d
         bid = d["branch"]["id"]
         s, d = req("POST", "/api/resources", {"branch_id": bid, "name": "R-2"}, new_owner)
         assert s == 201, d
-        s, _ = req("POST", "/api/members", {"name": "x", "email": "m1@test.local", "password": "password123", "role": "staff"}, staff)
+        s, _ = req("POST", "/api/members", {"name": "x", "email": "m1@test.local", "password": "password123456", "role": "staff"}, staff)
         assert s == 403  # staff of another tenant / not owner
-        s, d = req("POST", "/api/members", {"name": "عضو", "email": "m1@test.local", "password": "password123", "role": "staff"}, new_owner)
+        s, d = req("POST", "/api/members", {"name": "عضو", "email": "m1@test.local", "password": "password123456", "role": "staff"}, new_owner)
         assert s == 201, d
         member_id = d["member"]["id"]
         s, d = req("POST", f"/api/members/{member_id}/role", {"role": "auditor"}, new_owner)
@@ -206,7 +206,7 @@ def main():
         s, d = req("POST", "/api/subscription/usage", {"kind": "ai_messages", "ref_key": "a2", "amount": 1}, new_owner)
         assert d["usage"]["state"] == "exceeded", d
         # seats: owner + member = 2 = limit -> next member blocked
-        s, d = req("POST", "/api/members", {"name": "ثالث", "email": "m2@test.local", "password": "password123", "role": "staff"}, new_owner)
+        s, d = req("POST", "/api/members", {"name": "ثالث", "email": "m2@test.local", "password": "password123456", "role": "staff"}, new_owner)
         assert s == 429 and d["error"] == "quota_exceeded", d
         passed.append("F20 warning/exceeded alerts + seat quota enforced, no billing")
 

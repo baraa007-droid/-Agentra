@@ -184,20 +184,43 @@ except ValueError:
     PORT = 8765
 LOCK = threading.Lock()
 RATE_BUCKETS = defaultdict(deque)
+RATE_LOCK = threading.Lock()
+LOGIN_FAILURES = defaultdict(deque)
 RATE_LIMITS = {"login": 30, "public": 180, "webhook": 180, "general": 1200}  # per minute per IP
 
 def rate_limited(ip, group):
     if os.environ.get("AGENTRA_RATE_LIMIT") == "off" and not get_config().production:
         return False
     limit = RATE_LIMITS.get(group, RATE_LIMITS["general"])
-    q = RATE_BUCKETS[(ip, group)]
-    cutoff = time.time() - 60
-    while q and q[0] < cutoff:
-        q.popleft()
-    if len(q) >= limit:
-        return True
-    q.append(time.time())
-    return False
+    with RATE_LOCK:
+        q = RATE_BUCKETS[(ip, group)]
+        cutoff = time.time() - 60
+        while q and q[0] < cutoff:
+            q.popleft()
+        if len(q) >= limit:
+            return True
+        q.append(time.time())
+        if len(RATE_BUCKETS) > 10000:  # bound memory under IP churn
+            for key in [k for k, v in RATE_BUCKETS.items() if not v or v[-1] < cutoff][:1000]:
+                RATE_BUCKETS.pop(key, None)
+        return False
+
+def login_failure_limited(key):
+    with RATE_LOCK:
+        q = LOGIN_FAILURES[key]; cutoff = time.time() - 900
+        while q and q[0] < cutoff: q.popleft()
+        return len(q) >= 10
+
+def record_login_failure(key):
+    with RATE_LOCK:
+        LOGIN_FAILURES[key].append(time.time())
+
+def clear_login_failures(key):
+    with RATE_LOCK:
+        LOGIN_FAILURES.pop(key, None)
+
+def token_hash(token):
+    return hashlib.sha256(str(token).encode()).hexdigest()
 
 _SECRET_PATTERNS = [
     (re.compile(r"(?i)\b(authorization|cookie|set-cookie)\s*:\s*[^\r\n]+"), r"\1: [redacted]"),
@@ -253,7 +276,7 @@ CREATE TABLE IF NOT EXISTS prices(id INTEGER PRIMARY KEY, tenant_id INTEGER, ser
 CREATE TABLE IF NOT EXISTS agents(id INTEGER PRIMARY KEY, tenant_id INTEGER, name TEXT, role TEXT, language TEXT, tools TEXT, limits TEXT, escalation TEXT, status TEXT DEFAULT 'published', version INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS kb_sources(id INTEGER PRIMARY KEY, tenant_id INTEGER, title TEXT, content TEXT, scope TEXT, status TEXT DEFAULT 'published', version INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, tenant_id INTEGER, name TEXT, phone TEXT, verified INTEGER DEFAULT 0, consent INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS conversations(id INTEGER PRIMARY KEY, tenant_id INTEGER, customer_id INTEGER, channel TEXT DEFAULT 'website', owner_type TEXT DEFAULT 'agent', owner_id INTEGER, status TEXT DEFAULT 'open', created_at TEXT);
+CREATE TABLE IF NOT EXISTS conversations(id INTEGER PRIMARY KEY, tenant_id INTEGER, customer_id INTEGER, channel TEXT DEFAULT 'website', owner_type TEXT DEFAULT 'agent', owner_id INTEGER, status TEXT DEFAULT 'open', created_at TEXT, access_token_hash TEXT);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, tenant_id INTEGER, conversation_id INTEGER, sender TEXT, body TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS opportunities(id INTEGER PRIMARY KEY, tenant_id INTEGER, customer_id INTEGER, title TEXT, stage TEXT, owner_id INTEGER, created_at TEXT);
 CREATE TABLE IF NOT EXISTS tickets(id INTEGER PRIMARY KEY, tenant_id INTEGER, customer_id INTEGER, subject TEXT, status TEXT DEFAULT 'open', priority TEXT DEFAULT 'normal', owner_id INTEGER, created_at TEXT);
@@ -449,6 +472,7 @@ def init_db():
         ("kb_sources", "source_filename", "ALTER TABLE kb_sources ADD COLUMN source_filename TEXT"),
         ("kb_sources", "content_hash", "ALTER TABLE kb_sources ADD COLUMN content_hash TEXT"),
         ("kb_chunks", "embedding", "ALTER TABLE kb_chunks ADD COLUMN embedding TEXT"),
+        ("conversations", "access_token_hash", "ALTER TABLE conversations ADD COLUMN access_token_hash TEXT"),
     ]:
         assert re.fullmatch(r"[a-z_]+", table)  # internal allowlisted identifier only
         existing = [r["name"] for r in conn.execute("PRAGMA table_info(" + table + ")")]
@@ -463,8 +487,12 @@ def init_db():
     assert_no_demo_accounts(conn, config)
     for t in conn.execute("SELECT id FROM tenants"):
         ensure_subscription(conn, t["id"])
-    for bk in conn.execute("SELECT id FROM bookings WHERE booking_token IS NULL OR booking_token=''"):
-        conn.execute("UPDATE bookings SET booking_token=? WHERE id=?", (secrets.token_urlsafe(24), bk["id"]))
+    for bk in conn.execute("SELECT id,booking_token FROM bookings"):
+        if not bk["booking_token"]:
+            conn.execute("UPDATE bookings SET booking_token=? WHERE id=?", (token_hash(secrets.token_urlsafe(24)), bk["id"]))
+        elif not re.fullmatch(r"[0-9a-f]{64}", bk["booking_token"]):
+            conn.execute("UPDATE bookings SET booking_token=? WHERE id=?", (token_hash(bk["booking_token"]), bk["id"]))
+    conn.execute("DELETE FROM sessions WHERE expires_at<=?", (iso(now()),))
     for src in conn.execute("SELECT id,tenant_id,content FROM kb_sources"):
         if not conn.execute("SELECT 1 FROM kb_chunks WHERE tenant_id=? AND source_id=?", (src["tenant_id"], src["id"])).fetchone():
             index_kb_source(conn, src["tenant_id"], src["id"], src["content"] or "")
@@ -541,7 +569,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Permitted-Cross-Domain-Policies", "none")
+        if get_config().production:
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 
     def send_json(self, code, obj):
         self._status = code
@@ -562,12 +595,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def body_json(self):
         try:
-            return json.loads(self.raw_body() or b"{}")
+            value = json.loads(self.raw_body() or b"{}")
         except Exception:
-            return {}
+            raise ValueError("invalid_json")
+        if not isinstance(value, dict):
+            raise ValueError("invalid_json_object")
+        return value
 
     def auth(self, conn):
-        tok = (self.headers.get("Authorization") or "").replace("Bearer ", "")
+        header = self.headers.get("Authorization") or ""
+        tok = header[7:].strip() if header.lower().startswith("bearer ") else ""
         if not tok:
             return None
         row = conn.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>?",
@@ -608,10 +645,30 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method):
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
-        if int(self.headers.get("Content-Length") or 0) > 1500000:
+        try:
+            content_length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.send_json(400, {"error": "invalid_content_length"})
+        if content_length < 0:
+            return self.send_json(400, {"error": "invalid_content_length"})
+        if self.headers.get("Transfer-Encoding"):
+            return self.send_json(400, {"error": "transfer_encoding_unsupported"})
+        if content_length > 1500000:
             return self.send_json(413, {"error": "too_large", "message_ar": "الطلب كبير جداً"})
+        if method == "POST" and "webhook" not in path:
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host", "")
+            if origin and urlparse(origin).netloc != host:
+                return self.send_json(403, {"error": "cross_origin_forbidden"})
+            if (self.headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
+                return self.send_json(403, {"error": "cross_origin_forbidden"})
         group = "login" if path == "/api/login" else "webhook" if "webhook" in path else "public" if path.startswith("/api/public") else "general"
-        if rate_limited(self.client_address[0], group):
+        client_ip = self.client_address[0]
+        if os.environ.get("AGENTRA_TRUST_PROXY", "").lower() in {"1", "true", "yes"}:
+            forwarded = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            if re.fullmatch(r"[0-9a-fA-F:.]{3,45}", forwarded):
+                client_ip = forwarded
+        if rate_limited(client_ip, group):
             return self.send_json(429, {"error": "rate_limited", "message_ar": "طلبات كثيرة، انتظر قليلاً ثم أعد المحاولة"})
         try:
             with LOCK:
@@ -620,6 +677,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.dispatch(conn, method, path, qs)
                 finally:
                     conn.close()
+        except ValueError:
+            self.send_json(422, {"error": "invalid_json", "message_ar": "بيانات JSON غير صالحة"})
         except Exception as e:  # never leak internals to clients or logs
             log_event(logging.ERROR, "unhandled_error", method=method, path=path,
                       error_type=type(e).__name__, detail=redact(str(e)))
@@ -632,17 +691,36 @@ class Handler(BaseHTTPRequestHandler):
             config = get_config()
             return self.send_json(200, {"status": "ok", "service": "agentra-mvp",
                                         "environment": config.environment, "demo_mode": config.demo_mode})
+        if path == "/api/logout" and method == "POST":
+            header = self.headers.get("Authorization") or ""
+            tok = header[7:].strip() if header.lower().startswith("bearer ") else ""
+            if tok:
+                conn.execute("DELETE FROM sessions WHERE token=?", (session_digest(tok),))
+                if not get_config().production:
+                    conn.execute("DELETE FROM sessions WHERE token=?", (tok,))
+                conn.commit()
+            return self.send_json(200, {"ok": True})
         if path == "/api/login" and method == "POST":
             b = self.body_json()
-            u = conn.execute("SELECT * FROM users WHERE email=?", (b.get("email", ""),)).fetchone()
+            email = str(b.get("email", "")).strip().lower()[:254]
+            password = str(b.get("password", ""))[:1024]
+            failure_key = (self.client_address[0], email)
+            if login_failure_limited(failure_key):
+                return self.send_json(429, {"error": "login_rate_limited", "message_ar": "محاولات دخول كثيرة، انتظر ثم أعد المحاولة"})
+            u = conn.execute("SELECT * FROM users WHERE lower(email)=?", (email,)).fetchone()
             if not u:
+                hash_pw(password, "0" * 32, PW_ITERATIONS)  # timing equalization
+                record_login_failure(failure_key)
                 return self.send_json(401, {"error": "invalid_credentials", "message_ar": "بيانات الدخول غير صحيحة"})
             iterations = u["pw_iterations"] if "pw_iterations" in u.keys() and u["pw_iterations"] else 60_000
-            _, h = hash_pw(b.get("password", ""), u["salt"], iterations)
+            _, h = hash_pw(password, u["salt"], iterations)
             if not hmac.compare_digest(h, u["pw_hash"]):
+                record_login_failure(failure_key)
                 return self.send_json(401, {"error": "invalid_credentials", "message_ar": "بيانات الدخول غير صحيحة"})
+            clear_login_failures(failure_key)
+            conn.execute("DELETE FROM sessions WHERE expires_at<=?", (iso(now()),))
             if iterations < PW_ITERATIONS:  # transparent upgrade, demo passwords unchanged
-                salt, h = hash_pw(b.get("password", ""))
+                salt, h = hash_pw(password)
                 conn.execute("UPDATE users SET salt=?, pw_hash=?, pw_iterations=? WHERE id=?", (salt, h, PW_ITERATIONS, u["id"]))
             tok = secrets.token_urlsafe(32)
             conn.execute("INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)", (session_digest(tok), u["id"], iso(now() + timedelta(hours=12))))
@@ -815,7 +893,7 @@ class Handler(BaseHTTPRequestHandler):
                 cur = conn.execute("INSERT INTO services(tenant_id,branch_id,name,name_en,duration_min,buffer_min) VALUES(?,?,?,?,?,?)",
                                    (tid, br["id"], b.get("name", ""), b.get("name_en", ""), int(b.get("duration_min", 60)), int(b.get("buffer_min", 0))))
                 conn.execute("INSERT INTO prices(tenant_id,service_id,amount_minor,currency,valid_from) VALUES(?,?,?,?,?)",
-                             (tid, cur.lastrowid, int(b.get("amount_minor", 0)), b.get("currency", "ILS"), iso(now())))
+                             (tid, cur.lastrowid, amount_minor, currency, iso(now())))
                 audit(conn, tid, user["email"], "service.created", "service", cur.lastrowid)
                 conn.commit()
                 return self.send_json(201, {"id": cur.lastrowid})
@@ -958,8 +1036,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not desc or qty < 1 or qty > 1000 or unit < 0 or unit > 100_000_000:
                         return self.send_json(422, {"error": "invalid_item", "message_ar": "بند غير صالح"})
                     clean.append((desc, qty, unit, qty * unit)); subtotal += qty * unit
-                discount = int(b.get("discount_minor", 0) or 0)
-                tax_bps = int(b.get("tax_rate_bps", 0) or 0)
+                try:
+                    discount = int(b.get("discount_minor", 0) or 0)
+                    tax_bps = int(b.get("tax_rate_bps", 0) or 0)
+                except (TypeError, ValueError):
+                    return self.send_json(422, {"error": "invalid_totals", "message_ar": "خصم أو ضريبة غير صالحة"})
                 if discount < 0 or discount > subtotal or tax_bps < 0 or tax_bps > 3000:
                     return self.send_json(422, {"error": "invalid_totals", "message_ar": "خصم أو ضريبة خارج الحدود"})
                 tax = round((subtotal - discount) * tax_bps / 10000)
@@ -1040,6 +1121,8 @@ class Handler(BaseHTTPRequestHandler):
             idem = str(b.get("idempotency_key") or f"invoice-{inv['id']}-{secrets.token_hex(6)}")[:160]
             existing = conn.execute("SELECT * FROM payment_attempts WHERE tenant_id=? AND idempotency_key=?", (tid, idem)).fetchone()
             if existing:
+                if existing["invoice_id"] != inv["id"]:
+                    return self.send_json(409, {"error": "idempotency_key_reused", "message_ar": "مفتاح عدم التكرار مستخدم لفاتورة أخرى"})
                 return self.send_json(200, {"attempt": dict(existing), "idempotent_replay": True})
             status, resp = adapter.create_checkout(inv, idem)
             cur = conn.execute("INSERT INTO payment_attempts(tenant_id,invoice_id,provider_checkout_id,checkout_url,idempotency_key,amount_minor,currency,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -1152,8 +1235,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 role = b.get("role", "staff")
                 email = str(b.get("email", "")).strip().lower()
-                if role not in {"owner", "branch_manager", "staff", "knowledge_editor", "auditor"} or "@" not in email or len(str(b.get("password", ""))) < 8:
-                    return self.send_json(422, {"error": "invalid_member", "message_ar": "دور أو بريد أو كلمة سر غير صالحة (8+)"})
+                if role not in {"owner", "branch_manager", "staff", "knowledge_editor", "auditor"} or "@" not in email or len(str(b.get("password", ""))) < 12:
+                    return self.send_json(422, {"error": "invalid_member", "message_ar": "دور أو بريد أو كلمة سر غير صالحة (12+)"})
                 if quota_status(conn, tid)["usage"]["seats"]["state"] == "exceeded":
                     return self.send_json(429, {"error": "quota_exceeded", "kind": "seats", "message_ar": "بلغت حصة المقاعد التجريبية"})
                 if conn.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
@@ -1182,6 +1265,7 @@ class Handler(BaseHTTPRequestHandler):
                 if owners <= 1:
                     return self.send_json(409, {"error": "last_owner", "message_ar": "لا يمكن إزالة آخر مالك"})
             conn.execute("UPDATE users SET role=? WHERE id=?", (role, member["id"]))
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (member["id"],))
             audit(conn, tid, user["email"], "member.role_changed", "user", member["id"], role)
             conn.commit()
             return self.send_json(200, {"ok": True, "member_id": member["id"], "role": role})
@@ -1212,7 +1296,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.require(conn, ROLES_WRITE):
                 return
             kind, ref = str(b.get("kind", "")), str(b.get("ref_key", "")).strip()
-            amount = int(b.get("amount", 1) or 1)
+            try:
+                amount = int(b.get("amount", 1) or 1)
+            except (TypeError, ValueError):
+                return self.send_json(422, {"error": "invalid_usage", "message_ar": "استهلاك غير صالح"})
             if kind not in DEFAULT_LIMITS or not ref or amount < 1 or amount > 10000:
                 return self.send_json(422, {"error": "invalid_usage", "message_ar": "استهلاك غير صالح"})
             cur = conn.execute("INSERT OR IGNORE INTO usage_events(tenant_id,kind,ref_key,amount,created_at) VALUES(?,?,?,?,?)",
@@ -1311,8 +1398,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not raw or len(raw) > limit:
                     raise ValueError("size")
                 if ext == ".pdf":
+                    if not raw.startswith(b"%PDF"):
+                        raise ValueError("magic")
                     content = extract_pdf(raw)
                 elif ext == ".docx":
+                    if not raw.startswith(b"PK\x03\x04"):
+                        raise ValueError("magic")
                     content = extract_docx(raw)
                 else:
                     content = raw.decode("utf-8")
@@ -1379,7 +1470,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(404, {"error": "not_found", "message_ar": "الحجز غير موجود"})
         if public:
             token = str(b.get("booking_token", ""))
-            if not bk["booking_token"] or not hmac.compare_digest(token, bk["booking_token"]):
+            if not bk["booking_token"] or not hmac.compare_digest(token_hash(token), bk["booking_token"]):
                 return self.send_json(403, {"error": "ownership_required", "message_ar": "رمز إثبات ملكية الحجز غير صحيح"})
             phone = re.sub(r"\D", "", str(b.get("phone", "")))
             stored = re.sub(r"\D", "", bk["customer_phone"] or "")
@@ -1406,8 +1497,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 conn.rollback(); raise
             out = dict(conn.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone())
-            if not public:
-                out.pop("booking_token", None)
+            out.pop("booking_token", None)
             return self.send_json(200, {"booking": out, "message_ar": "ألغي الحجز وتحرر الموعد"})
         # reschedule: validate + conflict-check first; only then move (old kept on any failure)
         try:
@@ -1442,8 +1532,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             conn.rollback(); raise
         out = dict(conn.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone())
-        if not public:
-            out.pop("booking_token", None)
+        out.pop("booking_token", None)
         return self.send_json(200, {"booking": out, "message_ar": "نقل الحجز بنجاح بعد تأكد توفر الوقت الجديد"})
 
     def public_onboard(self, conn):
@@ -1454,30 +1543,39 @@ class Handler(BaseHTTPRequestHandler):
         name = str(b.get("company_name", "")).strip()
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{2,39}", slug) or slug in {"admin", "api", "agentra"}:
             return self.send_json(422, {"error": "invalid_slug", "message_ar": "معرف شركة غير صالح"})
-        if not name or "@" not in email or len(str(b.get("password", ""))) < 8:
-            return self.send_json(422, {"error": "invalid_onboarding", "message_ar": "اسم وبريد وكلمة سر 8+ مطلوبة"})
+        if not name or "@" not in email or len(str(b.get("password", ""))) < 12:
+            return self.send_json(422, {"error": "invalid_onboarding", "message_ar": "اسم وبريد وكلمة سر 12+ مطلوبة"})
         if conn.execute("SELECT 1 FROM tenants WHERE slug=?", (slug,)).fetchone():
             return self.send_json(409, {"error": "slug_taken", "message_ar": "معرف الشركة مستخدم"})
         if conn.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
             return self.send_json(409, {"error": "email_taken", "message_ar": "البريد مستخدم"})
+        currency = str(b.get("currency", "ILS")).upper()
+        timezone_name = str(b.get("timezone", "Asia/Gaza"))
+        try:
+            from zoneinfo import ZoneInfo; ZoneInfo(timezone_name)
+            duration_min, buffer_min, amount_minor = int(b.get("duration_min", 60)), int(b.get("buffer_min", 0)), int(b.get("amount_minor", 0))
+        except Exception:
+            return self.send_json(422, {"error": "invalid_onboarding", "message_ar": "عملة أو منطقة زمنية أو أرقام غير صالحة"})
+        if not re.fullmatch(r"[A-Z]{3}", currency) or not (5 <= duration_min <= 1440 and 0 <= buffer_min <= 240 and 0 <= amount_minor <= 100_000_000):
+            return self.send_json(422, {"error": "invalid_onboarding", "message_ar": "عملة أو أرقام خارج الحدود"})
         cur = conn.execute("INSERT INTO tenants(slug,name,currency,timezone) VALUES(?,?,?,?)",
-                           (slug, name[:160], b.get("currency", "ILS"), b.get("timezone", "Asia/Gaza")))
+                           (slug, name[:160], currency, timezone_name))
         tid = cur.lastrowid
         salt, h = hash_pw(str(b["password"]))
         cur = conn.execute("INSERT INTO users(tenant_id,email,name,role,salt,pw_hash,pw_iterations) VALUES(?,?,?,'owner',?,?,?)",
                            (tid, email, str(b.get("owner_name", name))[:160], salt, h, PW_ITERATIONS))
         uid = cur.lastrowid
         cur = conn.execute("INSERT INTO branches(tenant_id,name,timezone) VALUES(?,?,?)",
-                           (tid, str(b.get("branch_name", "الفرع الرئيسي"))[:160], b.get("timezone", "Asia/Gaza")))
+                           (tid, str(b.get("branch_name", "الفرع الرئيسي"))[:160], timezone_name))
         bid = cur.lastrowid
         cur = conn.execute("INSERT INTO resources(tenant_id,branch_id,name,kind) VALUES(?,?,?,?)",
                            (tid, bid, str(b.get("resource_name", "RESOURCE-1"))[:160], "resource"))
         if b.get("service_name"):
             cur = conn.execute("INSERT INTO services(tenant_id,branch_id,name,name_en,duration_min,buffer_min) VALUES(?,?,?,?,?,?)",
                                (tid, bid, str(b["service_name"])[:160], str(b.get("service_name_en", ""))[:160],
-                                int(b.get("duration_min", 60)), int(b.get("buffer_min", 0))))
+                                duration_min, buffer_min))
             conn.execute("INSERT INTO prices(tenant_id,service_id,amount_minor,currency,valid_from) VALUES(?,?,?,?,?)",
-                         (tid, cur.lastrowid, int(b.get("amount_minor", 0)), b.get("currency", "ILS"), iso(now())))
+                         (tid, cur.lastrowid, amount_minor, currency, iso(now())))
         conn.execute("INSERT INTO agents(tenant_id,name,role,language,tools,limits,escalation) VALUES(?,?,?,?,?,?,?)",
                      (tid, "وكيل المبيعات والحجوزات", "sales_booking", "ar",
                       json.dumps(["search_catalog", "check_availability", "create_quote", "request_approval"]),
@@ -1501,29 +1599,33 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(404, {"error": "tenant_not_found", "message_ar": "الشركة غير موجودة"})
         tid = tenant["id"]
         conv_id = b.get("conversation_id")
+        conversation_token = None
         if conv_id:
             conv = conn.execute("SELECT * FROM conversations WHERE id=? AND tenant_id=?", (conv_id, tid)).fetchone()
-            if not conv:
-                return self.send_json(404, {"error": "not_found", "message_ar": "المحادثة غير موجودة"})
+            supplied = str(b.get("conversation_token", ""))
+            if not conv or not conv["access_token_hash"] or not hmac.compare_digest(token_hash(supplied), conv["access_token_hash"]):
+                return self.send_json(403, {"error": "conversation_ownership_required", "message_ar": "رمز ملكية المحادثة غير صحيح"})
             customer_id = conv["customer_id"]
         else:
             if quota_status(conn, tid)["usage"]["conversations"]["state"] == "exceeded":
                 return self.send_json(429, {"error": "quota_exceeded", "kind": "conversations",
                                             "message_ar": "بلغت الشركة حصة المحادثات التجريبية، تواصل مع الشركة مباشرة"})
             cur = conn.execute("INSERT INTO customers(tenant_id,name,phone,consent) VALUES(?,?,?,1)",
-                               (tid, b.get("name", "زائر"), b.get("phone", "")))
+                               (tid, str(b.get("name", "زائر"))[:160], str(b.get("phone", ""))[:32]))
             customer_id = cur.lastrowid
-            cur = conn.execute("INSERT INTO conversations(tenant_id,customer_id,created_at) VALUES(?,?,?)", (tid, customer_id, iso(now())))
+            conversation_token = secrets.token_urlsafe(32)
+            cur = conn.execute("INSERT INTO conversations(tenant_id,customer_id,created_at,access_token_hash) VALUES(?,?,?,?)",
+                               (tid, customer_id, iso(now()), token_hash(conversation_token)))
             conv_id = cur.lastrowid
             conv = conn.execute("SELECT * FROM conversations WHERE id=?", (conv_id,)).fetchone()
-        text = (b.get("message") or "").strip()
+        text = str(b.get("message") or "").strip()[:4000]
         if not text:
             return self.send_json(422, {"error": "empty_message", "message_ar": "الرسالة فارغة"})
         conn.execute("INSERT INTO messages(tenant_id,conversation_id,sender,body,created_at) VALUES(?,?,'customer',?,?)",
                      (tid, conv_id, text, iso(now())))
         if conv["owner_type"] == "human":
             conn.commit()
-            return self.send_json(200, {"conversation_id": conv_id, "reply": None,
+            return self.send_json(200, {"conversation_id": conv_id, "conversation_token": conversation_token, "reply": None,
                                         "note_ar": "المحادثة مع موظف بشري، الرد الآلي متوقف"})
         reply, meta = AI_PROVIDER.reply(conn, tenant, conv_id, customer_id, text)
         conn.execute("INSERT INTO messages(tenant_id,conversation_id,sender,body,created_at) VALUES(?,?,'agent',?,?)",
@@ -1532,7 +1634,8 @@ class Handler(BaseHTTPRequestHandler):
             conn.execute("INSERT INTO tickets(tenant_id,customer_id,subject,created_at) VALUES(?,?,?,?)",
                          (tid, customer_id, "تصعيد من الوكيل: معلومة غير موثقة", iso(now())))
         conn.commit()
-        return self.send_json(200, {"conversation_id": conv_id, "reply": reply, "meta": meta})
+        return self.send_json(200, {"conversation_id": conv_id, "conversation_token": conversation_token,
+                                    "reply": reply, "meta": meta})
 
     def whatsapp_verify(self, qs):
         adapter = WhatsAppCloudAdapter()
@@ -1567,12 +1670,22 @@ class Handler(BaseHTTPRequestHandler):
         if not tenant:
             return self.send_json(404, {"error": "tenant_not_found"})
         tid = tenant["id"]; processed = duplicates = 0
+        if not isinstance(payload, dict) or not isinstance(payload.get("entry", []), list):
+            return self.send_json(422, {"error": "invalid_payload"})
         for entry in payload.get("entry") or []:
+            if not isinstance(entry, dict):
+                continue
             for change in entry.get("changes") or []:
+                if not isinstance(change, dict):
+                    continue
                 value = change.get("value") or {}
+                if not isinstance(value, dict):
+                    continue
                 contacts = {c.get("wa_id"): ((c.get("profile") or {}).get("name") or "عميل واتساب")
-                            for c in value.get("contacts") or []}
+                            for c in value.get("contacts") or [] if isinstance(c, dict)}
                 for msg in value.get("messages") or []:
+                    if not isinstance(msg, dict):
+                        continue
                     event_id, wa_id = str(msg.get("id", "")), str(msg.get("from", ""))
                     text = ((msg.get("text") or {}).get("body") or "").strip()
                     if not event_id or not wa_id or not text:
@@ -1615,6 +1728,8 @@ class Handler(BaseHTTPRequestHandler):
                     audit(conn, tid, "whatsapp-cloud", "whatsapp.inbound", "wa_event", None, event_id)
                     processed += 1
                 for st in value.get("statuses") or []:
+                    if not isinstance(st, dict):
+                        continue
                     event_id, status = str(st.get("id", "")), str(st.get("status", ""))
                     if event_id and status in {"sent", "delivered", "read", "failed"}:
                         conn.execute("UPDATE wa_events SET status=? WHERE tenant_id=? AND provider_event_id=?",
@@ -1637,8 +1752,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(422, {"error": "invalid_json"})
         event_id = str(event.get("id", ""))
         event_type = str(event.get("type", ""))
+        if not isinstance(event, dict):
+            return self.send_json(422, {"error": "invalid_event"})
         data = event.get("data") or {}
         metadata = data.get("metadata") or {}
+        if not isinstance(data, dict) or not isinstance(metadata, dict):
+            return self.send_json(422, {"error": "invalid_event"})
         try:
             tid, invoice_id = int(metadata.get("tenant_id")), int(metadata.get("invoice_id"))
             amount = int(data.get("amount_minor"))
@@ -1744,13 +1863,20 @@ class Handler(BaseHTTPRequestHandler):
         if not tenant:
             return self.send_json(404, {"error": "tenant_not_found"})
         tid = tenant["id"]
-        idem = b.get("idempotency_key") or secrets.token_hex(8)
-        existing = conn.execute("SELECT * FROM bookings WHERE tenant_id=? AND idempotency_key=?", (tid, idem)).fetchone()
-        if existing:
-            return self.send_json(200, {"booking": dict(existing), "idempotent_replay": True})
+        idem = str(b.get("idempotency_key") or secrets.token_hex(16))[:160]
         quote = conn.execute("SELECT * FROM quotes WHERE id=? AND tenant_id=?", (b.get("quote_id"), tid)).fetchone()
         if not quote:
             return self.send_json(404, {"error": "quote_not_found", "message_ar": "العرض غير موجود"})
+        conv = conn.execute("SELECT * FROM conversations WHERE id=? AND tenant_id=?", (quote["conversation_id"], tid)).fetchone()
+        supplied = str(b.get("conversation_token", ""))
+        if not conv or not conv["access_token_hash"] or not hmac.compare_digest(token_hash(supplied), conv["access_token_hash"]):
+            return self.send_json(403, {"error": "conversation_ownership_required", "message_ar": "رمز ملكية المحادثة غير صحيح"})
+        existing = conn.execute("SELECT * FROM bookings WHERE tenant_id=? AND idempotency_key=?", (tid, idem)).fetchone()
+        if existing:
+            if existing["quote_id"] != quote["id"]:
+                return self.send_json(409, {"error": "idempotency_key_reused", "message_ar": "مفتاح عدم التكرار مستخدم لعرض آخر"})
+            replay = dict(existing); replay.pop("booking_token", None)
+            return self.send_json(200, {"booking": replay, "idempotent_replay": True})
         if quote["version"] != b.get("quote_version"):
             return self.send_json(409, {"error": "version_mismatch", "message_ar": "نسخة العرض تغيرت، راجع السعر الحالي"})
         if parse_iso(quote["expires_at"]) < now():
@@ -1758,6 +1884,7 @@ class Handler(BaseHTTPRequestHandler):
         if quote["status"] == "pending_approval":
             return self.send_json(409, {"error": "approval_required", "message_ar": "بانتظار موافقة المدير على السعر"})
         start, end = parse_iso(quote["start_at"]), parse_iso(quote["start_at"]) + timedelta(minutes=quote["duration_min"])
+        booking_token = secrets.token_urlsafe(32)
         # database-level conflict prevention: overlap check inside write transaction
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1773,7 +1900,7 @@ class Handler(BaseHTTPRequestHandler):
                 "INSERT INTO bookings(tenant_id,quote_id,quote_version,customer_id,resource_id,start_at,end_at,amount_minor,currency,idempotency_key,created_at,booking_token,version)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)",
                 (tid, quote["id"], quote["version"], quote["customer_id"], quote["resource_id"], iso(start), iso(end),
-                 quote["total_minor"], quote["currency"], idem, iso(now()), secrets.token_urlsafe(24)))
+                 quote["total_minor"], quote["currency"], idem, iso(now()), token_hash(booking_token)))
             conn.execute("UPDATE quotes SET status='accepted' WHERE id=?", (quote["id"],))
             conn.execute("UPDATE opportunities SET stage='booked' WHERE tenant_id=? AND customer_id=? AND stage='qualified'",
                          (tid, quote["customer_id"]))
@@ -1786,10 +1913,12 @@ class Handler(BaseHTTPRequestHandler):
             existing = conn.execute("SELECT * FROM bookings WHERE tenant_id=? AND quote_id=? AND quote_version=?",
                                     (tid, quote["id"], quote["version"])).fetchone()
             if existing:
-                return self.send_json(200, {"booking": dict(existing), "idempotent_replay": True})
+                replay = dict(existing); replay.pop("booking_token", None)
+                return self.send_json(200, {"booking": replay, "idempotent_replay": True})
             return self.send_json(409, {"error": "conflict", "message_ar": "تعارض حجز، أعد التحقق"})
-        booking = conn.execute("SELECT * FROM bookings WHERE id=?", (cur.lastrowid,)).fetchone()
-        return self.send_json(201, {"booking": dict(booking),
+        booking = dict(conn.execute("SELECT * FROM bookings WHERE id=?", (cur.lastrowid,)).fetchone())
+        booking["booking_token"] = booking_token  # raw token shown once; only its hash is stored
+        return self.send_json(201, {"booking": booking,
                                     "message_ar": f"تم تأكيد حجزك رقم B-{booking['id']} بسعر {booking['amount_minor']//100} شيكل"})
 
     def static(self, name, ctype):
