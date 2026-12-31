@@ -15,7 +15,7 @@ jobs:
           python-version: '3.12'
       - name: Compile
         run: python3 -m compileall -q server.py providers.py integrations.py eval tests tools
-      - name: Unit and integration tests (54)
+      - name: Unit and integration tests (67)
         run: |
           python3 tests/test_app.py
           python3 tests/test_new.py
@@ -23,6 +23,7 @@ jobs:
           python3 tests/test_production.py
           python3 tests/test_integrations.py
           python3 tests/test_security_audit.py
+          python3 tests/test_auth_monitoring.py
       - name: AI evaluation (200 cases)
         run: |
           python3 eval/generate_dataset.py
