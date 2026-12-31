@@ -293,3 +293,43 @@ def embed_text(text, dims=128):
 def semantic_score(a, b):
     va, vb = embed_text(a), embed_text(b)
     return round(sum(x * y for x, y in zip(va, vb)), 6)
+
+
+def signed_webhook_post(url, payload, secret="", timeout=5, event=""):
+    """POST JSON to an operator webhook, HMAC-signed when a secret is set.
+
+    Used for password-reset delivery and operational alerts. The caller is
+    responsible for validating the URL (https, or http on localhost tests).
+    Returns (status, body); raises on network failure so callers can log
+    and alert without leaking payload contents.
+    """
+    headers = {"X-Agentra-Event": event or str(payload.get("event", "agentra"))}
+    if secret:
+        raw = json.dumps(payload).encode()  # exact bytes _http_json sends
+        headers["X-Agentra-Signature"] = "sha256=" + hmac.new(
+            secret.encode(), raw, hashlib.sha256).hexdigest()
+    return _http_json("POST", url, payload, headers, timeout)
+
+
+def send_smtp_email(host, port, username, password, sender, recipient,
+                    subject, body, use_tls=True, timeout=10, smtp_factory=None):
+    """Send one plain-text email via stdlib SMTP (STARTTLS by default).
+
+    smtp_factory is injectable for tests. Credentials come from the host
+    secret manager via environment variables, never from the repository.
+    """
+    import smtplib
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = recipient
+    msg["Subject"] = subject
+    msg.set_content(body)
+    factory = smtp_factory or smtplib.SMTP
+    with factory(host, port, timeout=timeout) as smtp:
+        if use_tls:
+            smtp.starttls()
+        if username:
+            smtp.login(username, password)
+        smtp.send_message(msg)
+    return True
