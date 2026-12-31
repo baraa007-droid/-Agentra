@@ -28,12 +28,12 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px s
 <div><button onclick="toggleLang()">EN / عربي</button> <button onclick="logout()">تسجيل خروج</button></div></header>
 <nav id="nav"></nav><main id="main"><p>جارٍ التحميل…</p></main>
 <script>
-let token=localStorage.getItem('agentra_token'),lang='ar',chatConv=null,lastQuote=null,calOffset=0;
+let token=sessionStorage.getItem('agentra_token'),lang='ar',chatConv=null,chatToken=null,lastQuote=null,calOffset=0;
 const $=s=>document.querySelector(s);
 window.addEventListener('offline',()=>$('#offline').style.display='block');
 window.addEventListener('online',()=>$('#offline').style.display='none');
 function toggleLang(){lang=lang=='ar'?'en':'ar';document.documentElement.lang=lang;document.documentElement.dir=lang=='ar'?'rtl':'ltr';render()}
-function logout(){localStorage.removeItem('agentra_token');token=null;render()}
+async function logout(){try{await api('/api/logout',{method:'POST',body:{}})}catch(e){}sessionStorage.removeItem('agentra_token');token=null;render()}
 async function api(path,opts={}){let r;try{r=await fetch(path,{method:opts.method||'GET',headers:{'Content-Type':'application/json',Authorization:'Bearer '+(token||'')},body:opts.body?JSON.stringify(opts.body):undefined})}catch(e){throw{message_ar:'تعذر الاتصال بالخادم'}}
 let d=await r.json().catch(()=>({}));if(!r.ok)throw d;return d}
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -111,7 +111,7 @@ return `<div class="card"><h3>الفروع</h3>${b.map(x=>`<p>${esc(x.name)} · 
 <div class="card"><h3>الموارد</h3>${r.map(x=>`<p>${esc(x.name)} · فرع ${x.branch_id}</p>`).join('')}
 <input id="resn" placeholder="مورد جديد"><button onclick="addResource(${b[0]?b[0].id:0})">إضافة لأول فرع</button></div>
 <div class="card"><h3>الأعضاء والصلاحيات</h3>${m.map(x=>`<p>${esc(x.name)} — ${esc(x.email)} <span class="pill">${esc(x.role)}</span></p>`).join('')}
-<input id="memn" placeholder="اسم عضو"><input id="meme" placeholder="بريد العضو"><input id="memp" type="password" placeholder="كلمة سر مؤقتة 8+">
+<input id="memn" placeholder="اسم عضو"><input id="meme" placeholder="بريد العضو"><input id="memp" type="password" placeholder="كلمة سر مؤقتة 12+">
 <select id="memr"><option value="staff">موظف</option><option value="branch_manager">مدير فرع</option><option value="knowledge_editor">محرر معرفة</option><option value="auditor">مدقق</option></select>
 <button class="primary" onclick="addMember()">إضافة عضو (مالك فقط)</button></div>`},
 'الاشتراك والحصص':async()=>{let d=await api('/api/subscription');
@@ -141,7 +141,7 @@ async function render(){
   <p class="muted">حسابات تجريبية: owner / manager / staff / auditor @agentra.local — كلمات السر في README</p>
   <hr><h3>إنشاء شركة جديدة (إعداد ذاتي معزول)</h3>
   <input id="obname" placeholder="اسم الشركة"><input id="obslug" placeholder="معرف إنجليزي مثل my-company">
-  <input id="obemail" placeholder="بريد المالك"><input id="obpw" type="password" placeholder="كلمة سر 8+">
+  <input id="obemail" placeholder="بريد المالك"><input id="obpw" type="password" placeholder="كلمة سر 12+">
   <button onclick="onboard()">إنشاء شركتي</button><div id="oberr"></div></div>`;return}
  try{let me=await api('/api/me');$('#who').textContent=me.tenant.name+' · '+me.user.name+' ('+me.user.role+')'}catch(e){logout();return}
  $('#nav').innerHTML=Object.keys(views).map(v=>`<button class="${v==current?'on':''}" onclick="go('${v}')">${v}</button>`).join('');
@@ -149,7 +149,7 @@ async function render(){
  try{$('#main').innerHTML=await views[current]()}catch(e){$('#main').innerHTML=`<div class="err">${esc(e.message_ar||'حدث خطأ')} <button onclick="render()">إعادة المحاولة</button></div>`}
 }
 function go(v){current=v;render()}
-async function login(){try{let d=await api('/api/login',{method:'POST',body:{email:$('#email').value,password:$('#pw').value}});token=d.token;localStorage.setItem('agentra_token',token);render()}catch(e){$('#lerr').innerHTML=`<div class="err">${esc(e.message_ar||'فشل الدخول')}</div>`}}
+async function login(){try{let d=await api('/api/login',{method:'POST',body:{email:$('#email').value,password:$('#pw').value}});token=d.token;sessionStorage.setItem('agentra_token',token);render()}catch(e){$('#lerr').innerHTML=`<div class="err">${esc(e.message_ar||'فشل الدخول')}</div>`}}
 async function openConv(id){let d=await api('/api/conversations/'+id);$('#conv'+id).innerHTML=d.messages.map(m=>`<div class="msg ${esc(m.sender)}">${esc(m.body)}</div>`).join('')+
 `<input id="reply${id}" placeholder="رد الموظف"><button onclick="reply(${id})">إرسال الرد</button>`}
 async function takeover(id){try{await api(`/api/conversations/${id}/takeover`,{method:'POST',body:{}});render()}catch(e){alert(e.message_ar)}}
@@ -162,8 +162,8 @@ async function addKb(){await api('/api/kb',{method:'POST',body:{title:$('#kbt').
 async function addService(){await api('/api/services',{method:'POST',body:{name:$('#svn').value,amount_minor:Math.round(+$('#svp').value*100)}});render()}
 async function sendChat(msg){let text=msg||$('#cmsg').value;let log=$('#chatlog');
 log.innerHTML+=`<div class="msg customer">${esc(text)}</div>`;
-try{let d=await api('/api/public/chat',{method:'POST',body:{tenant_slug:'madina',name:$('#cname').value,conversation_id:chatConv,message:text}});
-chatConv=d.conversation_id;if(d.meta&&d.meta.quote_id)lastQuote={quote_id:d.meta.quote_id,quote_version:d.meta.quote_version};
+try{let d=await api('/api/public/chat',{method:'POST',body:{tenant_slug:'madina',name:$('#cname').value,conversation_id:chatConv,conversation_token:chatToken,message:text}});
+chatConv=d.conversation_id;if(d.conversation_token)chatToken=d.conversation_token;if(d.meta&&d.meta.quote_id)lastQuote={quote_id:d.meta.quote_id,quote_version:d.meta.quote_version};
 log.innerHTML+=d.reply?`<div class="msg agent">${esc(d.reply)}</div>`:`<p class="muted">${esc(d.note_ar||'')}</p>`}catch(e){log.innerHTML+=`<div class="err">${esc(e.message_ar||'خطأ')}</div>`}}
 function quickChat(t){sendChat(t)}
 async function waInbound(){let r=await fetch('/api/whatsapp/webhook',{method:'POST',headers:{'Content-Type':'application/json','X-Agentra-Simulator':'1'},
@@ -172,11 +172,11 @@ let d=await r.json();$('#waout').innerHTML=`<div class="msg agent">${esc(d.reply
 async function waSend(){try{let d=await api('/api/whatsapp/send',{method:'POST',body:{wa_id:$('#waid').value,body:'تذكير تجريبي بموعدك'}});
 $('#waout').innerHTML=`<p class="muted">${esc(d.note_ar)} · ${esc(d.status)}</p>`}catch(e){$('#waout').innerHTML=`<div class="err">${esc(e.message_ar||'تعذر')}</div>`}}
 async function acceptQuote(){let log=$('#chatlog');if(!lastQuote){log.innerHTML+='<div class="err">لا عرض حالي لقبوله</div>';return}
-try{let d=await api('/api/public/accept',{method:'POST',body:{tenant_slug:'madina',...lastQuote,idempotency_key:'web-'+chatConv+'-'+lastQuote.quote_version}});
+try{let d=await api('/api/public/accept',{method:'POST',body:{tenant_slug:'madina',conversation_token:chatToken,...lastQuote,idempotency_key:'web-'+chatConv+'-'+lastQuote.quote_version}});
 log.innerHTML+=`<div class="msg agent">${esc(d.message_ar||'تم التأكيد')}</div>`}
 catch(e){log.innerHTML+=`<div class="err">${esc(e.message_ar||'تعذر التأكيد — قيد التحقق، لا تكرر الإجراء')}</div>`}}
 async function onboard(){try{let d=await api('/api/public/onboard',{method:'POST',body:{company_name:$('#obname').value,slug:$('#obslug').value,email:$('#obemail').value,password:$('#obpw').value}});
-token=d.token;localStorage.setItem('agentra_token',token);render()}catch(e){$('#oberr').innerHTML=`<div class="err">${esc(e.message_ar||'تعذر الإنشاء')}</div>`}}
+token=d.token;sessionStorage.setItem('agentra_token',token);render()}catch(e){$('#oberr').innerHTML=`<div class="err">${esc(e.message_ar||'تعذر الإنشاء')}</div>`}}
 async function uploadKb(){let f=$('#kbfile').files[0];if(!f){alert('اختر ملفاً نصياً');return}
 if(!/\.(txt|md)$/i.test(f.name)||f.size>32768){alert('يسمح .txt/.md حتى 32KB فقط');return}
 try{let text=await f.text();let d=await api('/api/kb/upload',{method:'POST',body:{filename:f.name,content_type:f.type||'text/plain',content_text:text}});
