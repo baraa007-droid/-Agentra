@@ -1,0 +1,19 @@
+# Local evaluation only. No secrets are stored here.
+services:
+  agentra:
+    build: .
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      PORT: "8765"
+      AGENTRA_DB: /data/agentra.db
+      AGENTRA_AI_PROVIDER: deterministic
+    volumes:
+      - agentra-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  agentra-data:
