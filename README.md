@@ -72,3 +72,10 @@ python3 tests/test_app.py    # PASS 13/13
 python3 tests/test_production.py  # PASS 5/5
 ```
 التفاصيل والمتغيرات في `.env.example` و`docs/PRODUCTION_RUNBOOK.md`. هذا لا يحوّل SQLite أو المحاكيات إلى مزودين إنتاجيين حقيقيين.
+
+## تكاملات الإنتاج (Adapters)
+- **AI متوافق OpenAI**: `AGENTRA_AI_PROVIDER=openai-compatible` مع `AGENTRA_AI_API_KEY` و`AGENTRA_AI_MODEL` واختيارياً `AGENTRA_AI_BASE_URL` وtimeout/retry محدودين. النموذج يقترح ردوداً معلوماتية مؤسسة على مصادر الشركة المنشورة فقط؛ الأسعار والخصومات والحجوزات والخصوصية والتسليم تبقى مسارات خادم حتمية موثوقة. عند غياب المفتاح أو فشل المزود يرجع النظام للحتمي.
+- **WhatsApp Cloud API**: تحقق webhook بـ`hub.verify_token`، توقيع `X-Hub-Signature-256` بسر التطبيق، منع تكرار بمعرف الحدث، إرسال Graph API عند اكتمال متغيرات `WHATSAPP_*`، وحالة `pending_verification` عند نتيجة شبكة غير معروفة دون إعادة عمياء. المحاكي الاختباري باقٍ منفصلاً ومغلقاً في الإنتاج.
+- **دفع عام**: `POST /api/invoices/{id}/checkout` ينشئ جلسة hosted checkout بعقد `POST {PAYMENT_API_BASE_URL}/checkout/sessions` مع Idempotency-Key؛ webhook موقّع HMAC في `X-Agentra-Payment-Signature`، ولا تصبح الفاتورة مدفوعة إلا بعد مطابقة الشركة والمبلغ والعملة. تكرار الحدث idempotent والمبلغ المخالف مرفوض.
+- **معرفة PDF/DOCX وبحث دلالي محلي**: رفع حتى 1MB، استخراج DOCX آمن من `word/document.xml` مع حدود توسع، واستخراج PDF نصي محدود بمكتبة قياسية (لا OCR للصور)، مسودة ونشر بشري، وبحث هجين لفظي + hashing embedding محلي قابل للاستبدال بـpgvector.
+- اختبارات محاكاة HTTP محلية فقط: `python3 tests/test_integrations.py` — **PASS 5/5**، بلا مفاتيح أو إرسال أو دفع حقيقي.

@@ -10,6 +10,7 @@ fails closed to deterministic with a recorded warning, never to a
 half-configured external call.
 """
 import os
+from integrations import OpenAICompatibleProvider
 
 
 class AIProvider:
@@ -60,6 +61,8 @@ def get_provider(engine):
     requested = os.environ.get("AGENTRA_AI_PROVIDER", "deterministic").strip().lower()
     if requested in ("", "deterministic", "rules"):
         return DeterministicProvider(engine)
+    if requested in ("openai", "openai-compatible"):
+        return OpenAICompatibleProvider(engine)  # falls back deterministically without a key
     # Unknown/unconfigured provider: fail closed to deterministic.
     provider = DeterministicProvider(engine)
     provider.fallback_warning = f"provider '{requested}' not configured; using deterministic"

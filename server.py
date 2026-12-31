@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Agentra MVP core — Python stdlib + SQLite. No external AI, WhatsApp, or payments.
+"""Agentra core — Python stdlib + SQLite, env-configured integration adapters.
 
 Deterministic rule-based sales/booking agent (temporary stand-in for an AI
 provider). Proposal and execution are separated: the agent only proposes;
 trusted server services validate permissions, approvals, and conflicts
 before any state-changing execution.
 """
-import hashlib, hmac, json, logging, os, re, secrets, sqlite3, sys, threading, time
+import base64, hashlib, hmac, json, logging, os, re, secrets, sqlite3, sys, threading, time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from providers import get_provider
+from integrations import WhatsAppCloudAdapter, PaymentAdapter, extract_docx, extract_pdf, embed_text, semantic_score
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -77,8 +78,19 @@ def load_config(env=None):
     if production and env.get("AGENTRA_RATE_LIMIT", "").strip().lower() == "off":
         errors.append("AGENTRA_RATE_LIMIT must not be off in production")
     provider = env.get("AGENTRA_AI_PROVIDER", "deterministic").strip().lower()
-    if production and provider not in {"", "deterministic", "rules"}:
-        errors.append("AGENTRA_AI_PROVIDER has no implemented production provider yet")
+    if provider not in {"", "deterministic", "rules", "openai", "openai-compatible"}:
+        errors.append("AGENTRA_AI_PROVIDER must be deterministic or openai-compatible")
+    for group, names in {
+        "WhatsApp": ("WHATSAPP_ACCESS_TOKEN", "WHATSAPP_PHONE_NUMBER_ID", "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN"),
+        "Payment": ("PAYMENT_API_KEY", "PAYMENT_WEBHOOK_SECRET", "PAYMENT_API_BASE_URL"),
+    }.items():
+        present = [n for n in names if env.get(n, "").strip()]
+        if present and len(present) != len(names):
+            errors.append(f"{group} integration is partially configured; set all of: " + ", ".join(names))
+    for name in ("AGENTRA_AI_BASE_URL", "WHATSAPP_GRAPH_BASE_URL", "PAYMENT_API_BASE_URL"):
+        value = env.get(name, "").strip()
+        if value and not (value.startswith("https://") or value.startswith("http://127.0.0.1") or value.startswith("http://localhost")):
+            errors.append(f"{name} must use https (http allowed only for localhost tests)")
     db_path = env.get("AGENTRA_DB", "").strip() or os.path.join(BASE, "agentra.db")
     if production:
         if not env.get("AGENTRA_DB", "").strip():
@@ -154,7 +166,10 @@ def get_config():
             "AGENTRA_RATE_LIMIT", "AGENTRA_AI_PROVIDER", "AGENTRA_DB", "SESSION_SECRET", "PORT", "HOST",
             "AGENTRA_INITIAL_TENANT_NAME", "AGENTRA_INITIAL_TENANT_SLUG", "AGENTRA_INITIAL_OWNER_NAME",
             "AGENTRA_INITIAL_OWNER_EMAIL", "AGENTRA_INITIAL_OWNER_PASSWORD", "AGENTRA_INITIAL_BRANCH_NAME",
-            "AGENTRA_INITIAL_TIMEZONE", "AGENTRA_INITIAL_RESOURCE_NAME")
+            "AGENTRA_INITIAL_TIMEZONE", "AGENTRA_INITIAL_RESOURCE_NAME", "AGENTRA_AI_API_KEY", "OPENAI_API_KEY",
+            "AGENTRA_AI_MODEL", "AGENTRA_AI_BASE_URL", "WHATSAPP_ACCESS_TOKEN", "WHATSAPP_PHONE_NUMBER_ID",
+            "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN", "WHATSAPP_TENANT_SLUG", "WHATSAPP_GRAPH_BASE_URL",
+            "PAYMENT_API_KEY", "PAYMENT_WEBHOOK_SECRET", "PAYMENT_API_BASE_URL")
     signature = tuple(os.environ.get(k, "") for k in keys)
     if signature not in _CONFIG_CACHE:
         _CONFIG_CACHE.clear()
@@ -257,7 +272,9 @@ CREATE TABLE IF NOT EXISTS campaign_recipients(id INTEGER PRIMARY KEY, tenant_id
 CREATE TABLE IF NOT EXISTS subscriptions(id INTEGER PRIMARY KEY, tenant_id INTEGER UNIQUE, plan TEXT DEFAULT 'trial_internal', status TEXT DEFAULT 'trial', limits_json TEXT, period_start TEXT, period_end TEXT, created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS usage_events(id INTEGER PRIMARY KEY, tenant_id INTEGER, kind TEXT, ref_key TEXT, amount INTEGER DEFAULT 1, created_at TEXT, UNIQUE(tenant_id, kind, ref_key));
 CREATE TABLE IF NOT EXISTS recommendations(id INTEGER PRIMARY KEY, tenant_id INTEGER, kind TEXT, title TEXT, detail TEXT, evidence TEXT, fingerprint TEXT, status TEXT DEFAULT 'draft', reviewed_by INTEGER, review_reason TEXT, created_at TEXT, updated_at TEXT, UNIQUE(tenant_id, fingerprint));
-CREATE TABLE IF NOT EXISTS kb_chunks(id INTEGER PRIMARY KEY, tenant_id INTEGER, source_id INTEGER, chunk_index INTEGER, content TEXT, tokens TEXT, UNIQUE(tenant_id, source_id, chunk_index));
+CREATE TABLE IF NOT EXISTS kb_chunks(id INTEGER PRIMARY KEY, tenant_id INTEGER, source_id INTEGER, chunk_index INTEGER, content TEXT, tokens TEXT, embedding TEXT, UNIQUE(tenant_id, source_id, chunk_index));
+CREATE TABLE IF NOT EXISTS payment_attempts(id INTEGER PRIMARY KEY, tenant_id INTEGER, invoice_id INTEGER, provider TEXT DEFAULT 'generic', provider_checkout_id TEXT, checkout_url TEXT, idempotency_key TEXT, amount_minor INTEGER, currency TEXT, status TEXT, created_at TEXT, updated_at TEXT, UNIQUE(tenant_id, idempotency_key));
+CREATE TABLE IF NOT EXISTS payment_events(id INTEGER PRIMARY KEY, tenant_id INTEGER, provider_event_id TEXT, invoice_id INTEGER, event_type TEXT, amount_minor INTEGER, currency TEXT, status TEXT, created_at TEXT, UNIQUE(tenant_id, provider_event_id));
 """
 
 def db():
@@ -413,8 +430,8 @@ def index_kb_source(conn, tid, source_id, content):
     chunks = chunk_text(content)
     for i, chunk in enumerate(chunks):
         tokens = " ".join(sorted(set(re.findall(r"[\w\u0600-\u06FF]{2,}", chunk.lower()))))
-        conn.execute("INSERT INTO kb_chunks(tenant_id,source_id,chunk_index,content,tokens) VALUES(?,?,?,?,?)",
-                     (tid, source_id, i, chunk, tokens))
+        conn.execute("INSERT INTO kb_chunks(tenant_id,source_id,chunk_index,content,tokens,embedding) VALUES(?,?,?,?,?,?)",
+                     (tid, source_id, i, chunk, tokens, json.dumps(embed_text(chunk))))
     return len(chunks)
 
 def init_db():
@@ -431,6 +448,7 @@ def init_db():
         ("bookings", "rescheduled_count", "ALTER TABLE bookings ADD COLUMN rescheduled_count INTEGER DEFAULT 0"),
         ("kb_sources", "source_filename", "ALTER TABLE kb_sources ADD COLUMN source_filename TEXT"),
         ("kb_sources", "content_hash", "ALTER TABLE kb_sources ADD COLUMN content_hash TEXT"),
+        ("kb_chunks", "embedding", "ALTER TABLE kb_chunks ADD COLUMN embedding TEXT"),
     ]:
         assert re.fullmatch(r"[a-z_]+", table)  # internal allowlisted identifier only
         existing = [r["name"] for r in conn.execute("PRAGMA table_info(" + table + ")")]
@@ -536,12 +554,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def raw_body(self):
+        if getattr(self, "_raw_body", None) is None:
+            n = int(self.headers.get("Content-Length") or 0)
+            self._raw_body = self.rfile.read(n) if n else b""
+        return self._raw_body
+
     def body_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if not n:
-            return {}
         try:
-            return json.loads(self.rfile.read(n) or b"{}")
+            return json.loads(self.raw_body() or b"{}")
         except Exception:
             return {}
 
@@ -587,9 +608,9 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method):
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
-        if int(self.headers.get("Content-Length") or 0) > 65536:
+        if int(self.headers.get("Content-Length") or 0) > 1500000:
             return self.send_json(413, {"error": "too_large", "message_ar": "الطلب كبير جداً"})
-        group = "login" if path == "/api/login" else "webhook" if "whatsapp/webhook" in path else "public" if path.startswith("/api/public") else "general"
+        group = "login" if path == "/api/login" else "webhook" if "webhook" in path else "public" if path.startswith("/api/public") else "general"
         if rate_limited(self.client_address[0], group):
             return self.send_json(429, {"error": "rate_limited", "message_ar": "طلبات كثيرة، انتظر قليلاً ثم أعد المحاولة"})
         try:
@@ -634,10 +655,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.public_chat(conn)
         if path == "/api/public/accept" and method == "POST":
             return self.public_accept(conn)
+        if path == "/api/whatsapp/webhook" and method == "GET":
+            return self.whatsapp_verify(qs)
         if path == "/api/whatsapp/webhook" and method == "POST":
-            if not get_config().simulators_enabled:
-                return self.send_json(404, {"error": "not_found"})
-            return self.whatsapp_webhook(conn)
+            if self.headers.get("X-Agentra-Simulator") == "1":
+                if not get_config().simulators_enabled:
+                    return self.send_json(404, {"error": "not_found"})
+                return self.whatsapp_webhook(conn)
+            return self.whatsapp_cloud_webhook(conn)
+        if path == "/api/payments/webhook" and method == "POST":
+            return self.payment_webhook(conn)
         if path == "/api/public/onboard" and method == "POST":
             if not get_config().public_onboard_enabled:
                 return self.send_json(403, {"error": "public_onboard_disabled",
@@ -843,7 +870,7 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(AI_PROVIDER, "fallback_warning", None):
                 st["fallback_warning"] = AI_PROVIDER.fallback_warning
             return self.send_json(200, st)
-        if path.startswith("/api/whatsapp/") and not get_config().simulators_enabled:
+        if path.startswith("/api/whatsapp/") and not (get_config().simulators_enabled or WhatsAppCloudAdapter().configured):
             return self.send_json(404, {"error": "not_found"})
         if path == "/api/whatsapp/events" and method == "GET":
             return self.send_json(200, rows("SELECT * FROM wa_events WHERE tenant_id=? ORDER BY id DESC LIMIT 200", (tid,)))
@@ -857,14 +884,19 @@ class Handler(BaseHTTPRequestHandler):
             last = parse_iso(contact["last_inbound_at"]) if contact["last_inbound_at"] else None
             if not last or now() - last > timedelta(hours=24):
                 return self.send_json(409, {"error": "window_closed", "message_ar": "انتهت نافذة 24 ساعة، يلزم قالب معتمد"})
-            status = "pending_verification" if b.get("simulate_unknown") else "simulated_sent"
-            eid = "sim-out-" + secrets.token_hex(6)
+            adapter = WhatsAppCloudAdapter()
+            if adapter.configured and not b.get("simulate"):
+                status, provider_id = adapter.send_text(wa_id, str(b.get("body", "")))
+                eid = provider_id or ("wa-out-" + secrets.token_hex(8))
+            else:
+                status = "pending_verification" if b.get("simulate_unknown") else "simulated_sent"
+                eid = "sim-out-" + secrets.token_hex(6)
             cur = conn.execute("INSERT INTO wa_events(tenant_id,provider_event_id,direction,wa_id,body,status,created_at) VALUES(?,?,'outbound',?,?,?,?)",
                                (tid, eid, wa_id, redact(b.get("body", "")), status, iso(now())))
-            audit(conn, tid, user["email"], "whatsapp.simulated_send", "wa_event", cur.lastrowid, status)
+            audit(conn, tid, user["email"], "whatsapp.send", "wa_event", cur.lastrowid, status)
             conn.commit()
             return self.send_json(201, {"id": cur.lastrowid, "provider_event_id": eid, "status": status,
-                                        "note_ar": "محاكاة اختبارية فقط، لم يرسل شيء خارجياً"})
+                                        "note_ar": "أرسل عبر WhatsApp Cloud API" if status == "sent" else "قيد التحقق: لا تعيد الإرسال قبل التحقق" if status == "pending_verification" else "محاكاة اختبارية فقط، لم يرسل شيء خارجياً"})
         m = re.match(r"^/api/whatsapp/events/(\d+)/verify$", path)
         if m and method == "POST":
             if not self.require(conn, ROLES_WRITE - {"knowledge_editor"}):
@@ -993,6 +1025,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"invoice": dict(conn.execute("SELECT * FROM invoices WHERE id=?", (inv["id"],)).fetchone()),
                                         "note_ar": "مراجعة داخلية فقط، لا دفع ولا تحصيل"})
 
+        m = re.match(r"^/api/invoices/(\d+)/checkout$", path)
+        if m and method == "POST":
+            if not self.require(conn, {"owner", "branch_manager"}):
+                return
+            inv = conn.execute("SELECT * FROM invoices WHERE id=? AND tenant_id=?", (int(m.group(1)), tid)).fetchone()
+            if not inv:
+                return self.send_json(404, {"error": "not_found", "message_ar": "الفاتورة غير موجودة"})
+            if inv["payment_status"] == "paid":
+                return self.send_json(409, {"error": "already_paid", "message_ar": "الفاتورة مدفوعة"})
+            adapter = PaymentAdapter()
+            if not adapter.configured:
+                return self.send_json(503, {"error": "payment_not_configured", "message_ar": "مزود الدفع غير مهيأ بمتغيرات البيئة"})
+            idem = str(b.get("idempotency_key") or f"invoice-{inv['id']}-{secrets.token_hex(6)}")[:160]
+            existing = conn.execute("SELECT * FROM payment_attempts WHERE tenant_id=? AND idempotency_key=?", (tid, idem)).fetchone()
+            if existing:
+                return self.send_json(200, {"attempt": dict(existing), "idempotent_replay": True})
+            status, resp = adapter.create_checkout(inv, idem)
+            cur = conn.execute("INSERT INTO payment_attempts(tenant_id,invoice_id,provider_checkout_id,checkout_url,idempotency_key,amount_minor,currency,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                               (tid, inv["id"], resp.get("id"), resp.get("url"), idem, inv["total_minor"], inv["currency"], status, iso(now()), iso(now())))
+            audit(conn, tid, user["email"], "payment.checkout_created", "invoice", inv["id"], status)
+            conn.commit()
+            return self.send_json(201 if status == "checkout_created" else 202,
+                                  {"attempt": dict(conn.execute("SELECT * FROM payment_attempts WHERE id=?", (cur.lastrowid,)).fetchone()),
+                                   "checkout_url": resp.get("url"), "status": status})
         # ---------- F18 marketing draft campaigns (no real send) ----------
         def campaign_segment(segment):
             base = "SELECT * FROM customers WHERE tenant_id=?"
@@ -1240,18 +1296,30 @@ class Handler(BaseHTTPRequestHandler):
             filename = str(b.get("filename", "")).strip()
             base = os.path.basename(filename)
             ext = os.path.splitext(base)[1].lower()
-            if base != filename or ext not in {".txt", ".md"} or ".." in filename:
-                return self.send_json(422, {"error": "invalid_file_type", "message_ar": "يسمح بملفات نصية .txt أو .md فقط"})
+            allowed = {".txt", ".md", ".pdf", ".docx"}
+            if base != filename or ext not in allowed or ".." in filename:
+                return self.send_json(422, {"error": "invalid_file_type", "message_ar": "يسمح بملفات .txt أو .md أو .pdf أو .docx فقط"})
             ctype = str(b.get("content_type", "")).lower()
-            if ctype and ctype not in {"text/plain", "text/markdown", "text/x-markdown"}:
+            allowed_types = {".txt": {"text/plain"}, ".md": {"text/markdown", "text/x-markdown", "text/plain"},
+                             ".pdf": {"application/pdf"},
+                             ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document"}}
+            if ctype and ctype not in allowed_types[ext]:
                 return self.send_json(422, {"error": "invalid_content_type", "message_ar": "نوع محتوى غير مسموح"})
             try:
                 raw = base64.b64decode(b.get("content_base64", ""), validate=True) if b.get("content_base64") else str(b.get("content_text", "")).encode()
-                content = raw.decode("utf-8")
+                limit = 1_000_000 if ext in {".pdf", ".docx"} else 32768
+                if not raw or len(raw) > limit:
+                    raise ValueError("size")
+                if ext == ".pdf":
+                    content = extract_pdf(raw)
+                elif ext == ".docx":
+                    content = extract_docx(raw)
+                else:
+                    content = raw.decode("utf-8")
             except Exception:
-                return self.send_json(422, {"error": "invalid_encoding", "message_ar": "الملف ليس نص UTF-8 صالحاً"})
-            if not content.strip() or len(raw) > 32768 or "\x00" in content:
-                return self.send_json(422, {"error": "invalid_size", "message_ar": "الملف فارغ أو أكبر من 32KB أو يحتوي محتوى ثنائياً"})
+                return self.send_json(422, {"error": "invalid_file", "message_ar": "تعذر استخراج نص آمن من الملف أو تجاوز 1MB"})
+            if not content.strip() or len(content) > 500_000 or "\x00" in content:
+                return self.send_json(422, {"error": "no_extractable_text", "message_ar": "لا نص قابل للاستخراج؛ ملفات PDF المصورة تحتاج OCR غير متوفر"})
             digest = hashlib.sha256(raw).hexdigest()
             existing = conn.execute("SELECT * FROM kb_sources WHERE tenant_id=? AND content_hash=?", (tid, digest)).fetchone()
             if existing:
@@ -1273,13 +1341,14 @@ class Handler(BaseHTTPRequestHandler):
             results = []
             for chunk in conn.execute("SELECT c.*,s.title,s.status FROM kb_chunks c JOIN kb_sources s ON s.id=c.source_id "
                                       "WHERE c.tenant_id=? AND s.status='published' ORDER BY c.id", (tid,)):
-                score = sum(1 for t in terms if t in chunk["tokens"] or t in chunk["content"].lower())
-                if score:
+                lexical = sum(1 for t in terms if t in chunk["tokens"] or t in chunk["content"].lower())
+                score = round(lexical + max(0.0, semantic_score(q, chunk["content"])), 4)
+                if lexical or score >= 0.25:
                     results.append({"source_id": chunk["source_id"], "title": chunk["title"], "chunk_index": chunk["chunk_index"],
                                     "content": chunk["content"], "score": score})
             results.sort(key=lambda x: -x["score"])
             return self.send_json(200, {"query": q, "results": results[:10],
-                                        "note_ar": "بحث بسيط داخل مصادر شركتك المنشورة فقط"})
+                                        "note_ar": "بحث هجين لفظي ودلالي محلي داخل مصادر شركتك المنشورة فقط؛ قابل للاستبدال بـpgvector"})
         m = re.match(r"^/api/kb/(\d+)/publish$", path)
         if m and method == "POST":
             if not self.require(conn, {"owner", "branch_manager"}):
@@ -1464,6 +1533,149 @@ class Handler(BaseHTTPRequestHandler):
                          (tid, customer_id, "تصعيد من الوكيل: معلومة غير موثقة", iso(now())))
         conn.commit()
         return self.send_json(200, {"conversation_id": conv_id, "reply": reply, "meta": meta})
+
+    def whatsapp_verify(self, qs):
+        adapter = WhatsAppCloudAdapter()
+        if not adapter.configured:
+            return self.send_json(404, {"error": "not_found"})
+        mode = (qs.get("hub.mode") or [""])[0]
+        token = (qs.get("hub.verify_token") or [""])[0]
+        challenge = (qs.get("hub.challenge") or [""])[0]
+        if mode == "subscribe" and hmac.compare_digest(token, adapter.verify_token):
+            body = challenge.encode()
+            self._status = 200
+            self.send_response(200); self.send_header("Content-Type", "text/plain")
+            self.security_headers(); self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body); return
+        return self.send_json(403, {"error": "verify_failed"})
+
+    def whatsapp_cloud_webhook(self, conn):
+        """Real WhatsApp Cloud API webhook: signature first, idempotent events."""
+        adapter = WhatsAppCloudAdapter()
+        if not adapter.configured:
+            if get_config().simulators_enabled:
+                return self.send_json(403, {"error": "simulator_only", "message_ar": "هذه نقطة محاكاة اختبارية فقط"})
+            return self.send_json(404, {"error": "not_found"})
+        raw = self.raw_body()
+        if not adapter.verify_signature(raw, self.headers.get("X-Hub-Signature-256", "")):
+            return self.send_json(403, {"error": "invalid_signature"})
+        try:
+            payload = json.loads(raw or b"{}")
+        except Exception:
+            return self.send_json(422, {"error": "invalid_json"})
+        tenant = conn.execute("SELECT * FROM tenants WHERE slug=?", (adapter.tenant_slug,)).fetchone()
+        if not tenant:
+            return self.send_json(404, {"error": "tenant_not_found"})
+        tid = tenant["id"]; processed = duplicates = 0
+        for entry in payload.get("entry") or []:
+            for change in entry.get("changes") or []:
+                value = change.get("value") or {}
+                contacts = {c.get("wa_id"): ((c.get("profile") or {}).get("name") or "عميل واتساب")
+                            for c in value.get("contacts") or []}
+                for msg in value.get("messages") or []:
+                    event_id, wa_id = str(msg.get("id", "")), str(msg.get("from", ""))
+                    text = ((msg.get("text") or {}).get("body") or "").strip()
+                    if not event_id or not wa_id or not text:
+                        continue
+                    if conn.execute("SELECT 1 FROM wa_events WHERE tenant_id=? AND provider_event_id=?",
+                                    (tid, event_id)).fetchone():
+                        duplicates += 1; continue
+                    contact = conn.execute("SELECT * FROM wa_contacts WHERE tenant_id=? AND wa_id=?", (tid, wa_id)).fetchone()
+                    if contact:
+                        customer_id = contact["customer_id"]
+                        conn.execute("UPDATE wa_contacts SET last_inbound_at=? WHERE id=?", (iso(now()), contact["id"]))
+                    else:
+                        cur = conn.execute("INSERT INTO customers(tenant_id,name,phone,consent) VALUES(?,?,?,1)",
+                                           (tid, contacts.get(wa_id, "عميل واتساب"), wa_id))
+                        customer_id = cur.lastrowid
+                        conn.execute("INSERT INTO wa_contacts(tenant_id,wa_id,customer_id,consent,last_inbound_at) VALUES(?,?,?,?,?)",
+                                     (tid, wa_id, customer_id, 1, iso(now())))
+                    conv = conn.execute("SELECT * FROM conversations WHERE tenant_id=? AND customer_id=? AND channel='whatsapp' ORDER BY id DESC LIMIT 1",
+                                        (tid, customer_id)).fetchone()
+                    if conv:
+                        conv_id = conv["id"]
+                    else:
+                        cur = conn.execute("INSERT INTO conversations(tenant_id,customer_id,channel,created_at) VALUES(?,?,'whatsapp',?)",
+                                           (tid, customer_id, iso(now()))); conv_id = cur.lastrowid
+                        conv = conn.execute("SELECT * FROM conversations WHERE id=?", (conv_id,)).fetchone()
+                    conn.execute("INSERT INTO wa_events(tenant_id,provider_event_id,direction,wa_id,body,status,conversation_id,created_at) VALUES(?,?,'inbound',?,?,'received',?,?)",
+                                 (tid, event_id, wa_id, text, conv_id, iso(now())))
+                    conn.execute("INSERT INTO messages(tenant_id,conversation_id,sender,body,created_at) VALUES(?,?,'customer',?,?)",
+                                 (tid, conv_id, text, iso(now())))
+                    if conv["owner_type"] != "human":
+                        reply, meta = AI_PROVIDER.reply(conn, tenant, conv_id, customer_id, text)
+                        conn.execute("INSERT INTO messages(tenant_id,conversation_id,sender,body,created_at) VALUES(?,?,'agent',?,?)",
+                                     (tid, conv_id, reply, iso(now())))
+                        status, provider_id = adapter.send_text(wa_id, reply)
+                        conn.execute("INSERT INTO wa_events(tenant_id,provider_event_id,direction,wa_id,body,status,conversation_id,created_at) VALUES(?,?,'outbound',?,?,?,?,?)",
+                                     (tid, provider_id or (event_id + ":reply"), wa_id, reply, status, conv_id, iso(now())))
+                        if meta.get("escalate"):
+                            conn.execute("INSERT INTO tickets(tenant_id,customer_id,subject,created_at) VALUES(?,?,?,?)",
+                                         (tid, customer_id, "تصعيد من واتساب", iso(now())))
+                    audit(conn, tid, "whatsapp-cloud", "whatsapp.inbound", "wa_event", None, event_id)
+                    processed += 1
+                for st in value.get("statuses") or []:
+                    event_id, status = str(st.get("id", "")), str(st.get("status", ""))
+                    if event_id and status in {"sent", "delivered", "read", "failed"}:
+                        conn.execute("UPDATE wa_events SET status=? WHERE tenant_id=? AND provider_event_id=?",
+                                     (status, tid, event_id))
+        conn.commit()
+        return self.send_json(200, {"processed": processed, "duplicates": duplicates})
+
+    def payment_webhook(self, conn):
+        """Generic signed payment webhook; invoice paid only after
+        signature + tenant + amount + currency verification."""
+        adapter = PaymentAdapter()
+        if not adapter.configured:
+            return self.send_json(404, {"error": "not_found"})
+        raw = self.raw_body()
+        if not adapter.verify_signature(raw, self.headers.get("X-Agentra-Payment-Signature", "")):
+            return self.send_json(403, {"error": "invalid_signature"})
+        try:
+            event = json.loads(raw or b"{}")
+        except Exception:
+            return self.send_json(422, {"error": "invalid_json"})
+        event_id = str(event.get("id", ""))
+        event_type = str(event.get("type", ""))
+        data = event.get("data") or {}
+        metadata = data.get("metadata") or {}
+        try:
+            tid, invoice_id = int(metadata.get("tenant_id")), int(metadata.get("invoice_id"))
+            amount = int(data.get("amount_minor"))
+        except Exception:
+            return self.send_json(422, {"error": "invalid_event"})
+        currency = str(data.get("currency", ""))
+        if not event_id or not event_type:
+            return self.send_json(422, {"error": "invalid_event"})
+        existing = conn.execute("SELECT * FROM payment_events WHERE tenant_id=? AND provider_event_id=?",
+                                (tid, event_id)).fetchone()
+        if existing:
+            return self.send_json(200, {"duplicate": True, "status": existing["status"]})
+        inv = conn.execute("SELECT * FROM invoices WHERE id=? AND tenant_id=?", (invoice_id, tid)).fetchone()
+        if not inv:
+            return self.send_json(404, {"error": "invoice_not_found"})
+        if amount != inv["total_minor"] or currency != inv["currency"]:
+            conn.execute("INSERT INTO payment_events(tenant_id,provider_event_id,invoice_id,event_type,amount_minor,currency,status,created_at) VALUES(?,?,?,?,?,?,'rejected_mismatch',?)",
+                         (tid, event_id, invoice_id, event_type, amount, currency, iso(now())))
+            audit(conn, tid, "payment-webhook", "payment.rejected_mismatch", "invoice", invoice_id, event_id)
+            conn.commit()
+            return self.send_json(409, {"error": "amount_mismatch", "message_ar": "المبلغ أو العملة لا يطابق الفاتورة، لم تحدث أي حالة"})
+        if event_type in {"checkout.completed", "payment.succeeded", "invoice.paid"}:
+            conn.execute("UPDATE invoices SET payment_status='paid',status='paid',updated_at=? WHERE id=?", (iso(now()), invoice_id))
+            conn.execute("UPDATE payment_attempts SET status='paid',updated_at=? WHERE tenant_id=? AND invoice_id=? AND status IN ('checkout_created','pending_verification')",
+                         (iso(now()), tid, invoice_id))
+            status = "paid"
+        elif event_type in {"checkout.expired", "payment.failed"}:
+            conn.execute("UPDATE payment_attempts SET status='failed',updated_at=? WHERE tenant_id=? AND invoice_id=? AND status='checkout_created'",
+                         (iso(now()), tid, invoice_id))
+            status = "failed"
+        else:
+            status = "ignored"
+        conn.execute("INSERT INTO payment_events(tenant_id,provider_event_id,invoice_id,event_type,amount_minor,currency,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                     (tid, event_id, invoice_id, event_type, amount, currency, status, iso(now())))
+        audit(conn, tid, "payment-webhook", "payment." + status, "invoice", invoice_id, event_id)
+        conn.commit()
+        return self.send_json(200, {"duplicate": False, "status": status, "invoice_id": invoice_id})
 
     def whatsapp_webhook(self, conn):
         """F15 test simulator only: no real WhatsApp account, no external send."""
