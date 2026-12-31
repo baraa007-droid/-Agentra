@@ -1341,7 +1341,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     init_db()
     print(f"Agentra MVP running at http://127.0.0.1:{PORT}  (db: {DB_PATH})")
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    ThreadingHTTPServer((os.environ.get("HOST","0.0.0.0"), PORT), Handler).serve_forever()
 
 if __name__ == "__main__":
     main()
