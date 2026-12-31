@@ -65,3 +65,10 @@ python3 tests/test_app.py    # PASS 13/13
 - PostgreSQL مرجعي: `db/postgres/001_schema.sql` و`002_pgvector_optional.sql`؛ لم يُنفذ على PostgreSQL بعد.
 - فحوصات: `tools/security_scan.py`، `tools/a11y_check.py`، `tools/validate_postgres_sql.py`.
 - أدلة: `docs/PRODUCTION_RUNBOOK.md`، `docs/POSTGRES_MIGRATION.md`، `docs/READINESS.md`.
+
+## وضع الإنتاج الآمن
+التطوير وحده يبذر حسابات demo. في `AGENTRA_ENV=production` تُغلق demo والمحاكيات والإعداد الذاتي العام افتراضياً، ويُرفض الإقلاع عند غياب `SESSION_SECRET` قوي أو مسار قاعدة مطلق أو عند تفعيل demo/المحاكيات/تعطيل حد المعدل أو وجود حسابات demo في القاعدة. أول إقلاع على قاعدة فارغة ينشئ شركة ومالكاً وفرعاً ومورداً ووكيلاً من متغيرات `AGENTRA_INITIAL_*` المحقونة من مدير أسرار المنصة؛ بعد نجاحه احذف `AGENTRA_INITIAL_OWNER_PASSWORD` من البيئة. إعادة الإقلاع لا تكرر الشركة أو المالك ولا تحتاج كلمة سر البوّابة. الجلسات تُخزن مجزأة بـ HMAC، والسجلات تنقح كلمات السر والرموز وAuthorization وCookie وبيانات اعتماد الروابط ولا تسجل query/body/headers.
+```bash
+python3 tests/test_production.py  # PASS 5/5
+```
+التفاصيل والمتغيرات في `.env.example` و`docs/PRODUCTION_RUNBOOK.md`. هذا لا يحوّل SQLite أو المحاكيات إلى مزودين إنتاجيين حقيقيين.

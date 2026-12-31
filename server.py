@@ -6,22 +6,173 @@ provider). Proposal and execution are separated: the agent only proposes;
 trusted server services validate permissions, approvals, and conflicts
 before any state-changing execution.
 """
-import hashlib, hmac, json, os, re, secrets, sqlite3, threading, time
+import hashlib, hmac, json, logging, os, re, secrets, sqlite3, sys, threading, time
 from collections import defaultdict, deque
+from dataclasses import dataclass, field
 from providers import get_provider
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+LOGGER = logging.getLogger("agentra")
+
+class ConfigError(RuntimeError):
+    """Unsafe or incomplete runtime configuration; messages name variables, never values."""
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    environment: str
+    demo_mode: bool
+    simulators_enabled: bool
+    public_onboard_enabled: bool
+    db_path: str
+    host: str
+    port: int
+    session_secret: str = field(repr=False)
+    initial_tenant_name: str = ""
+    initial_tenant_slug: str = ""
+    initial_owner_name: str = ""
+    initial_owner_email: str = ""
+    initial_owner_password: str = field(default="", repr=False)
+    initial_branch_name: str = "الفرع الرئيسي"
+    initial_timezone: str = "Asia/Gaza"
+    initial_resource_name: str = "RESOURCE-1"
+
+    @property
+    def production(self):
+        return self.environment == "production"
+
+    @property
+    def has_initial_owner(self):
+        return bool(self.initial_owner_email)
+
+def _parse_bool(env, name, default, errors):
+    raw = env.get(name)
+    if raw is None or raw == "":
+        return default
+    value = raw.strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    errors.append(f"{name} must be true or false")
+    return default
+
+def load_config(env=None):
+    env = os.environ if env is None else env
+    errors = []
+    environment = env.get("AGENTRA_ENV", "development").strip().lower()
+    if environment not in {"development", "test", "production"}:
+        errors.append("AGENTRA_ENV must be development, test, or production")
+        environment = "development"
+    production = environment == "production"
+    demo_mode = _parse_bool(env, "AGENTRA_DEMO_MODE", not production, errors)
+    simulators = _parse_bool(env, "AGENTRA_ENABLE_SIMULATORS", not production, errors)
+    public_onboard = _parse_bool(env, "AGENTRA_ALLOW_PUBLIC_ONBOARD", not production, errors)
+    if production and demo_mode:
+        errors.append("AGENTRA_DEMO_MODE must be false in production")
+    if production and simulators:
+        errors.append("AGENTRA_ENABLE_SIMULATORS must be false in production")
+    if production and env.get("AGENTRA_RATE_LIMIT", "").strip().lower() == "off":
+        errors.append("AGENTRA_RATE_LIMIT must not be off in production")
+    provider = env.get("AGENTRA_AI_PROVIDER", "deterministic").strip().lower()
+    if production and provider not in {"", "deterministic", "rules"}:
+        errors.append("AGENTRA_AI_PROVIDER has no implemented production provider yet")
+    db_path = env.get("AGENTRA_DB", "").strip() or os.path.join(BASE, "agentra.db")
+    if production:
+        if not env.get("AGENTRA_DB", "").strip():
+            errors.append("AGENTRA_DB is required in production")
+        elif not os.path.isabs(db_path):
+            errors.append("AGENTRA_DB must be an absolute path in production")
+        elif not os.path.isdir(os.path.dirname(db_path) or "."):
+            errors.append("AGENTRA_DB parent directory must exist in production")
+    session_secret = env.get("SESSION_SECRET", "")
+    if production:
+        lowered = session_secret.lower()
+        if len(session_secret) < 32 or any(x in lowered for x in ("replace", "change-me", "example", "placeholder")):
+            errors.append("SESSION_SECRET must be at least 32 characters and not a placeholder in production")
+    elif not session_secret:
+        # Development/test only: sessions intentionally do not survive restart.
+        session_secret = secrets.token_urlsafe(32)
+    try:
+        port = int(env.get("PORT", "8765"))
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        errors.append("PORT must be an integer between 1 and 65535")
+        port = 8765
+    initial = {
+        "initial_tenant_name": env.get("AGENTRA_INITIAL_TENANT_NAME", "").strip(),
+        "initial_tenant_slug": env.get("AGENTRA_INITIAL_TENANT_SLUG", "").strip().lower(),
+        "initial_owner_name": env.get("AGENTRA_INITIAL_OWNER_NAME", "").strip(),
+        "initial_owner_email": env.get("AGENTRA_INITIAL_OWNER_EMAIL", "").strip().lower(),
+        "initial_owner_password": env.get("AGENTRA_INITIAL_OWNER_PASSWORD", ""),
+    }
+    if any(initial.values()):
+        required = {
+            "initial_tenant_name": "AGENTRA_INITIAL_TENANT_NAME",
+            "initial_tenant_slug": "AGENTRA_INITIAL_TENANT_SLUG",
+            "initial_owner_name": "AGENTRA_INITIAL_OWNER_NAME",
+            "initial_owner_email": "AGENTRA_INITIAL_OWNER_EMAIL",
+            "initial_owner_password": "AGENTRA_INITIAL_OWNER_PASSWORD",
+        }
+        for key, name in required.items():
+            if not initial[key]:
+                errors.append(f"{name} is required when initial-owner bootstrap is configured")
+        if initial["initial_tenant_slug"] and not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", initial["initial_tenant_slug"]):
+            errors.append("AGENTRA_INITIAL_TENANT_SLUG must be a lowercase slug")
+        email = initial["initial_owner_email"]
+        if email and (not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or email.endswith((".local", ".test", ".example"))):
+            errors.append("AGENTRA_INITIAL_OWNER_EMAIL must be a real email address")
+        password = initial["initial_owner_password"]
+        weak = {"owner123", "manager123", "staff123", "knowledge123", "auditor123", "password123", "changeme123456"}
+        classes = sum(bool(re.search(p, password)) for p in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]"))
+        if password and (len(password) < 14 or classes < 3 or password.lower() in weak):
+            errors.append("AGENTRA_INITIAL_OWNER_PASSWORD must be at least 14 characters across 3 character classes and not a known demo password")
+    timezone_name = env.get("AGENTRA_INITIAL_TIMEZONE", "Asia/Gaza").strip() or "Asia/Gaza"
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(timezone_name)
+    except Exception:
+        errors.append("AGENTRA_INITIAL_TIMEZONE must be a valid IANA timezone")
+    if errors:
+        raise ConfigError("Unsafe Agentra configuration: " + "; ".join(errors))
+    return RuntimeConfig(
+        environment=environment, demo_mode=demo_mode, simulators_enabled=simulators,
+        public_onboard_enabled=public_onboard, db_path=db_path,
+        host=env.get("HOST", "0.0.0.0"), port=port, session_secret=session_secret,
+        initial_branch_name=env.get("AGENTRA_INITIAL_BRANCH_NAME", "الفرع الرئيسي").strip() or "الفرع الرئيسي",
+        initial_timezone=timezone_name,
+        initial_resource_name=env.get("AGENTRA_INITIAL_RESOURCE_NAME", "RESOURCE-1").strip() or "RESOURCE-1",
+        **initial,
+    )
+
+_CONFIG_CACHE = {}
+def get_config():
+    keys = ("AGENTRA_ENV", "AGENTRA_DEMO_MODE", "AGENTRA_ENABLE_SIMULATORS", "AGENTRA_ALLOW_PUBLIC_ONBOARD",
+            "AGENTRA_RATE_LIMIT", "AGENTRA_AI_PROVIDER", "AGENTRA_DB", "SESSION_SECRET", "PORT", "HOST",
+            "AGENTRA_INITIAL_TENANT_NAME", "AGENTRA_INITIAL_TENANT_SLUG", "AGENTRA_INITIAL_OWNER_NAME",
+            "AGENTRA_INITIAL_OWNER_EMAIL", "AGENTRA_INITIAL_OWNER_PASSWORD", "AGENTRA_INITIAL_BRANCH_NAME",
+            "AGENTRA_INITIAL_TIMEZONE", "AGENTRA_INITIAL_RESOURCE_NAME")
+    signature = tuple(os.environ.get(k, "") for k in keys)
+    if signature not in _CONFIG_CACHE:
+        _CONFIG_CACHE.clear()
+        _CONFIG_CACHE[signature] = load_config()
+    return _CONFIG_CACHE[signature]
+
+# Backwards-compatible names for tools/tests; runtime paths resolve through get_config().
 DB_PATH = os.environ.get("AGENTRA_DB", os.path.join(BASE, "agentra.db"))
-PORT = int(os.environ.get("PORT", "8765"))
+try:
+    PORT = int(os.environ.get("PORT", "8765"))
+except ValueError:
+    PORT = 8765
 LOCK = threading.Lock()
 RATE_BUCKETS = defaultdict(deque)
 RATE_LIMITS = {"login": 30, "public": 180, "webhook": 180, "general": 1200}  # per minute per IP
 
 def rate_limited(ip, group):
-    if os.environ.get("AGENTRA_RATE_LIMIT") == "off":
+    if os.environ.get("AGENTRA_RATE_LIMIT") == "off" and not get_config().production:
         return False
     limit = RATE_LIMITS.get(group, RATE_LIMITS["general"])
     q = RATE_BUCKETS[(ip, group)]
@@ -33,9 +184,33 @@ def rate_limited(ip, group):
     q.append(time.time())
     return False
 
-_SECRET_RE = re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key|authorization|bearer)\s*[:=]?\s*\S+")
+_SECRET_PATTERNS = [
+    (re.compile(r"(?i)\b(authorization|cookie|set-cookie)\s*:\s*[^\r\n]+"), r"\1: [redacted]"),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [redacted]"),
+    (re.compile(r"(?i)([\"']?(?:password|passwd|secret|token|api[_-]?key|session_secret|booking_token)[\"']?\s*[:=]\s*)[\"']?[^\"'\s,}\]]+"), r"\1[redacted]"),
+    (re.compile(r"([a-z][a-z0-9+.-]*://[^/\s:@]+:)[^@\s/]+(@)", re.I), r"\1[redacted]\2"),
+]
 def redact(text):
-    return _SECRET_RE.sub(r"\1=[redacted]", str(text or ""))[:500]
+    out = str(text or "")
+    for pattern, replacement in _SECRET_PATTERNS:
+        out = pattern.sub(replacement, out)
+    return out[:1000]
+
+def setup_logging():
+    if not LOGGER.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s agentra %(message)s"))
+        LOGGER.addHandler(handler)
+    LOGGER.setLevel(os.environ.get("AGENTRA_LOG_LEVEL", "INFO").upper())
+    LOGGER.propagate = False
+
+def log_event(level, event, **fields):
+    setup_logging()
+    safe = " ".join(f"{k}={redact(v)}" for k, v in fields.items() if v is not None)
+    LOGGER.log(level, "%s %s", event, safe)
+
+def session_digest(token):
+    return hmac.new(get_config().session_secret.encode(), str(token).encode(), hashlib.sha256).hexdigest()
 
 def now():
     return datetime.now(timezone.utc)
@@ -86,7 +261,7 @@ CREATE TABLE IF NOT EXISTS kb_chunks(id INTEGER PRIMARY KEY, tenant_id INTEGER, 
 """
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(get_config().db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
@@ -94,6 +269,52 @@ def db():
 def audit(conn, tenant_id, actor, action, entity, entity_id, detail=""):
     conn.execute("INSERT INTO audit_log(tenant_id,actor,action,entity,entity_id,detail,created_at) VALUES(?,?,?,?,?,?,?)",
                  (tenant_id, actor, action, entity, entity_id, redact(detail), iso(now())))
+
+DEMO_EMAILS = {
+    "owner@agentra.local", "manager@agentra.local", "staff@agentra.local",
+    "knowledge@agentra.local", "auditor@agentra.local", "owner2@agentra.local",
+}
+
+def assert_no_demo_accounts(conn, config):
+    if not config.production:
+        return
+    found = conn.execute(
+        "SELECT COUNT(*) c FROM users WHERE lower(email) IN (?,?,?,?,?,?)",
+        tuple(sorted(DEMO_EMAILS))).fetchone()["c"]
+    if found:
+        raise ConfigError("Unsafe Agentra configuration: demo accounts exist in the production database; remove or rotate them before startup")
+
+def bootstrap_initial_owner(conn, config):
+    """Create exactly one tenant/owner from environment values; idempotent after first boot."""
+    if conn.execute("SELECT COUNT(*) c FROM tenants").fetchone()["c"]:
+        return False
+    if not config.has_initial_owner:
+        raise ConfigError(
+            "Unsafe Agentra configuration: empty database requires AGENTRA_INITIAL_TENANT_NAME, "
+            "AGENTRA_INITIAL_TENANT_SLUG, AGENTRA_INITIAL_OWNER_NAME, AGENTRA_INITIAL_OWNER_EMAIL, "
+            "and AGENTRA_INITIAL_OWNER_PASSWORD when demo mode is off")
+    cur = conn.cursor()
+    cur.execute("INSERT INTO tenants(slug,name,timezone) VALUES(?,?,?)",
+                (config.initial_tenant_slug, config.initial_tenant_name, config.initial_timezone))
+    tid = cur.lastrowid
+    salt, digest = hash_pw(config.initial_owner_password)
+    cur.execute("INSERT INTO users(tenant_id,email,name,role,salt,pw_hash,pw_iterations) VALUES(?,?,?,?,?,?,?)",
+                (tid, config.initial_owner_email, config.initial_owner_name, "owner", salt, digest, PW_ITERATIONS))
+    owner_id = cur.lastrowid
+    cur.execute("INSERT INTO branches(tenant_id,name,timezone) VALUES(?,?,?)",
+                (tid, config.initial_branch_name, config.initial_timezone))
+    branch_id = cur.lastrowid
+    cur.execute("INSERT INTO resources(tenant_id,branch_id,name,kind) VALUES(?,?,?,?)",
+                (tid, branch_id, config.initial_resource_name, "general"))
+    cur.execute("INSERT INTO agents(tenant_id,name,role,language,tools,limits,escalation) VALUES(?,?,?,?,?,?,?)",
+                (tid, "وكيل المبيعات والحجوزات", "sales_booking", "ar",
+                 json.dumps(["search_catalog", "check_availability", "create_quote", "request_approval"]),
+                 "لا خصم ولا تأكيد حجز منفرداً", "شكوى، تعارض، معلومة مفقودة"))
+    audit(conn, tid, "system", "tenant.bootstrap", "tenant", tid, "initial owner created from environment")
+    audit(conn, tid, "system", "user.bootstrap_owner", "user", owner_id, "initial owner created from environment")
+    conn.commit()
+    log_event(logging.INFO, "initial_owner_bootstrapped", tenant_id=tid)
+    return True
 
 def seed(conn):
     if conn.execute("SELECT COUNT(*) c FROM tenants").fetchone()["c"]:
@@ -197,6 +418,7 @@ def index_kb_source(conn, tid, source_id, content):
     return len(chunks)
 
 def init_db():
+    config = get_config()
     conn = db()
     conn.executescript(SCHEMA)
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)")]
@@ -215,7 +437,12 @@ def init_db():
         if col not in existing:
             conn.execute(ddl)
     conn.commit()
-    seed(conn)
+    assert_no_demo_accounts(conn, config)
+    if config.demo_mode:
+        seed(conn)
+    else:
+        bootstrap_initial_owner(conn, config)
+    assert_no_demo_accounts(conn, config)
     for t in conn.execute("SELECT id FROM tenants"):
         ensure_subscription(conn, t["id"])
     for bk in conn.execute("SELECT id FROM bookings WHERE booking_token IS NULL OR booking_token=''"):
@@ -299,6 +526,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
 
     def send_json(self, code, obj):
+        self._status = code
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -322,8 +550,12 @@ class Handler(BaseHTTPRequestHandler):
         if not tok:
             return None
         row = conn.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>?",
-                           (tok, iso(now()))).fetchone()
-        return row
+                           (session_digest(tok), iso(now()))).fetchone()
+        if row or get_config().production:
+            return row
+        # Development-only compatibility for sessions issued before digest storage.
+        return conn.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>?",
+                            (tok, iso(now()))).fetchone()
 
     def require(self, conn, roles=None):
         user = self.auth(conn)
@@ -342,6 +574,17 @@ class Handler(BaseHTTPRequestHandler):
         self.route("POST")
 
     def route(self, method):
+        self._status = 500
+        started = time.time()
+        try:
+            self._route(method)
+        finally:
+            # Path only: never log query strings, bodies, headers, tokens, or customer content.
+            log_event(logging.INFO, "http_request", method=method,
+                      path=urlparse(self.path).path, status=self._status,
+                      duration_ms=round((time.time() - started) * 1000, 1))
+
+    def _route(self, method):
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
         if int(self.headers.get("Content-Length") or 0) > 65536:
@@ -356,14 +599,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.dispatch(conn, method, path, qs)
                 finally:
                     conn.close()
-        except Exception as e:  # never leak internals
+        except Exception as e:  # never leak internals to clients or logs
+            log_event(logging.ERROR, "unhandled_error", method=method, path=path,
+                      error_type=type(e).__name__, detail=redact(str(e)))
             self.send_json(500, {"error": "internal", "message_ar": "حدث خطأ داخلي", "detail": "redacted"})
 
     def dispatch(self, conn, method, path, qs):
         if path in ("/", "/index.html") and method == "GET":
             return self.static("index.html", "text/html; charset=utf-8")
         if path == "/health":
-            return self.send_json(200, {"status": "ok", "service": "agentra-mvp"})
+            config = get_config()
+            return self.send_json(200, {"status": "ok", "service": "agentra-mvp",
+                                        "environment": config.environment, "demo_mode": config.demo_mode})
         if path == "/api/login" and method == "POST":
             b = self.body_json()
             u = conn.execute("SELECT * FROM users WHERE email=?", (b.get("email", ""),)).fetchone()
@@ -377,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
                 salt, h = hash_pw(b.get("password", ""))
                 conn.execute("UPDATE users SET salt=?, pw_hash=?, pw_iterations=? WHERE id=?", (salt, h, PW_ITERATIONS, u["id"]))
             tok = secrets.token_urlsafe(32)
-            conn.execute("INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)", (tok, u["id"], iso(now() + timedelta(hours=12))))
+            conn.execute("INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)", (session_digest(tok), u["id"], iso(now() + timedelta(hours=12))))
             audit(conn, u["tenant_id"], u["email"], "auth.login", "user", u["id"])
             conn.commit()
             t = conn.execute("SELECT * FROM tenants WHERE id=?", (u["tenant_id"],)).fetchone()
@@ -388,8 +635,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/public/accept" and method == "POST":
             return self.public_accept(conn)
         if path == "/api/whatsapp/webhook" and method == "POST":
+            if not get_config().simulators_enabled:
+                return self.send_json(404, {"error": "not_found"})
             return self.whatsapp_webhook(conn)
         if path == "/api/public/onboard" and method == "POST":
+            if not get_config().public_onboard_enabled:
+                return self.send_json(403, {"error": "public_onboard_disabled",
+                                            "message_ar": "إنشاء الشركات العام غير مفعّل في هذه البيئة"})
             return self.public_onboard(conn)
         m = re.match(r"^/api/public/bookings/(\d+)/(reschedule|cancel)$", path)
         if m and method == "POST":
@@ -591,6 +843,8 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(AI_PROVIDER, "fallback_warning", None):
                 st["fallback_warning"] = AI_PROVIDER.fallback_warning
             return self.send_json(200, st)
+        if path.startswith("/api/whatsapp/") and not get_config().simulators_enabled:
+            return self.send_json(404, {"error": "not_found"})
         if path == "/api/whatsapp/events" and method == "GET":
             return self.send_json(200, rows("SELECT * FROM wa_events WHERE tenant_id=? ORDER BY id DESC LIMIT 200", (tid,)))
         if path == "/api/whatsapp/send" and method == "POST":
@@ -1164,7 +1418,7 @@ class Handler(BaseHTTPRequestHandler):
         index_kb_source(conn, tid, cur.lastrowid, "يمكن تعديل أو إلغاء الحجز قبل الموعد بساعتين. الأسعار والمواعيد من الكتالوج المنظم فقط.")
         ensure_subscription(conn, tid)
         tok = secrets.token_urlsafe(32)
-        conn.execute("INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)", (tok, uid, iso(now() + timedelta(hours=12))))
+        conn.execute("INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)", (session_digest(tok), uid, iso(now() + timedelta(hours=12))))
         audit(conn, tid, email, "tenant.onboarded", "tenant", tid, slug)
         conn.commit()
         return self.send_json(201, {"token": tok, "tenant": {"id": tid, "slug": slug, "name": name},
@@ -1331,6 +1585,7 @@ class Handler(BaseHTTPRequestHandler):
         if not os.path.isfile(p):
             return self.send_json(404, {"error": "not_found"})
         data = open(p, "rb").read()
+        self._status = 200
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.security_headers()
@@ -1339,9 +1594,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 def main():
-    init_db()
-    print(f"Agentra MVP running at http://127.0.0.1:{PORT}  (db: {DB_PATH})")
-    ThreadingHTTPServer((os.environ.get("HOST","0.0.0.0"), PORT), Handler).serve_forever()
+    setup_logging()
+    try:
+        config = get_config()
+        init_db()
+    except ConfigError as exc:
+        log_event(logging.ERROR, "startup_refused", detail=redact(str(exc)))
+        return 2
+    except Exception as exc:
+        log_event(logging.ERROR, "startup_failed", error_type=type(exc).__name__, detail=redact(str(exc)))
+        return 1
+    log_event(logging.INFO, "startup", environment=config.environment, demo_mode=config.demo_mode,
+              simulators=config.simulators_enabled, public_onboard=config.public_onboard_enabled,
+              host=config.host, port=config.port)
+    ThreadingHTTPServer((config.host, config.port), Handler).serve_forever()
+    return 0
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
