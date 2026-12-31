@@ -124,6 +124,23 @@ return `<div class="card"><h3>تحليلات داخلية قابلة للمرا�
 <button class="primary" onclick="genRecs()">توليد من بيانات الشركة</button></div>
 <div class="card">${rows.length?rows.map(x=>`<p><b>${esc(x.title)}</b> <span class="pill">${esc(x.status)}</span><br><span class="muted">${esc(x.detail)} · دليل: ${esc(x.evidence)}</span>
 ${x.status=='draft'?`<br><button onclick="reviewRec(${x.id},'approve')">اعتماد داخلي</button> <button class="danger" onclick="reviewRec(${x.id},'reject')">رفض</button>`:''}</p>`).join(''):empty('لا توصيات بعد')}</div>`},
+'الأمان والجلسات':async()=>{let sec=await api('/api/security'),sess=await api('/api/security/sessions');
+return `<div class="card"><h3>التحقق الثنائي MFA</h3>
+<p>الحالة: <span class="pill ${sec.mfa_enabled?'':'warn'}">${sec.mfa_enabled?'مفعّل':'غير مفعّل'}</span>
+${sec.mfa_enabled?` · رموز استرداد متبقية: ${sec.recovery_codes_remaining}`:''}</p>
+<input id="mfapw" type="password" placeholder="كلمة السر الحالية">
+${sec.mfa_enabled?`<input id="mfacode" placeholder="رمز التطبيق أو رمز استرداد">
+<button onclick="regenRecovery()">رموز استرداد جديدة</button>
+<button class="danger" onclick="disableMfa()">تعطيل MFA</button>`
+:`<button class="primary" onclick="setupMfa()">بدء تفعيل MFA</button><div id="mfaout"></div>`}
+<div id="mfaerr"></div></div>
+<div class="card"><h3>تغيير كلمة السر</h3>
+<input id="curpw" type="password" placeholder="الحالية"><input id="newpw" type="password" placeholder="الجديدة 12+ وبثلاث فئات">
+<button onclick="changePassword()">تغيير وإلغاء الجلسات الأخرى</button></div>
+<div class="card"><h3>جلساتي</h3><p class="muted">السياسة: انتهاء مطلق ${sess.policy.ttl_hours} ساعة · خمول ${sess.policy.idle_minutes} دقيقة · حد ${sess.policy.max_per_user} جلسات</p>
+${sess.sessions.map(x=>`<p>${x.current?'<b>الحالية</b> · ':''}${esc(x.auth_method||'password')} · بدأت ${esc(x.created_at||'')} · آخر نشاط ${esc(x.last_seen_at||'')} · تنتهي ${esc(x.expires_at)}
+${x.current?'':`<button class="danger" onclick="revokeSession('${esc(x.session_id)}')">إلغاء</button>`}</p>`).join('')}
+<button onclick="revokeOthers()">إلغاء كل الجلسات الأخرى</button></div>`},
 'محادثة العميل':async()=>`<div class="card"><h3>موقع الشركة — محادثة العميلة سارة (تجربة حقيقية على البيانات)</h3>
 <input id="cname" value="سارة"><div id="chatlog"></div>
 <input id="cmsg" placeholder="مثال: تنظيف داخلي لسيارة صغيرة بكرة بعد الظهر، كم السعر؟">
@@ -138,6 +155,15 @@ async function render(){
   $('#main').innerHTML=`<div class="card" style="max-width:440px;margin:40px auto"><h2>تسجيل الدخول</h2>
   <input id="email" value="owner@agentra.local"><input id="pw" type="password" value="owner123">
   <button class="primary" onclick="login()">دخول</button><div id="lerr"></div>
+  <div id="mfabox" style="display:none"><h3>التحقق الثنائي</h3>
+  <input id="mfalogin" placeholder="رمز تطبيق المصادقة أو رمز استرداد" autocomplete="one-time-code">
+  <button class="primary" onclick="loginMfa()">تأكيد الرمز</button></div>
+  <hr><h3>نسيت كلمة السر؟</h3>
+  <input id="resetemail" placeholder="بريد الحساب">
+  <button onclick="requestReset()">طلب رمز إعادة تعيين</button><div id="resetout"></div>
+  <input id="resettoken" placeholder="رمز إعادة التعيين الواصل إليك">
+  <input id="resetpw" type="password" placeholder="كلمة سر جديدة 12+ وبثلاث فئات">
+  <button onclick="confirmReset()">تعيين كلمة السر الجديدة</button>
   <p class="muted">حسابات تجريبية: owner / manager / staff / auditor @agentra.local — كلمات السر في README</p>
   <hr><h3>إنشاء شركة جديدة (إعداد ذاتي معزول)</h3>
   <input id="obname" placeholder="اسم الشركة"><input id="obslug" placeholder="معرف إنجليزي مثل my-company">
@@ -149,7 +175,31 @@ async function render(){
  try{$('#main').innerHTML=await views[current]()}catch(e){$('#main').innerHTML=`<div class="err">${esc(e.message_ar||'حدث خطأ')} <button onclick="render()">إعادة المحاولة</button></div>`}
 }
 function go(v){current=v;render()}
-async function login(){try{let d=await api('/api/login',{method:'POST',body:{email:$('#email').value,password:$('#pw').value}});token=d.token;sessionStorage.setItem('agentra_token',token);render()}catch(e){$('#lerr').innerHTML=`<div class="err">${esc(e.message_ar||'فشل الدخول')}</div>`}}
+let mfaChallenge=null;
+async function login(){try{let d=await api('/api/login',{method:'POST',body:{email:$('#email').value,password:$('#pw').value}});
+if(d.mfa_required){mfaChallenge=d.challenge_token;$('#mfabox').style.display='block';$('#lerr').innerHTML=`<p class="muted">${esc(d.message_ar)}</p>`;return}
+token=d.token;sessionStorage.setItem('agentra_token',token);render()}catch(e){$('#lerr').innerHTML=`<div class="err">${esc(e.message_ar||'فشل الدخول')}</div>`}}
+async function loginMfa(){try{let d=await api('/api/login/mfa',{method:'POST',body:{challenge_token:mfaChallenge,code:$('#mfalogin').value}});
+token=d.token;sessionStorage.setItem('agentra_token',token);render()}catch(e){$('#lerr').innerHTML=`<div class="err">${esc(e.message_ar||'رمز غير صحيح')}</div>`}}
+async function requestReset(){try{let d=await api('/api/password-reset/request',{method:'POST',body:{email:$('#resetemail').value}});
+$('#resetout').innerHTML=`<p class="muted">${esc(d.message_ar)}</p>`}catch(e){$('#resetout').innerHTML=`<div class="err">${esc(e.message_ar||'تعذر الطلب')}</div>`}}
+async function confirmReset(){try{let d=await api('/api/password-reset/confirm',{method:'POST',body:{token:$('#resettoken').value,new_password:$('#resetpw').value}});
+$('#resetout').innerHTML=`<p class="muted">${esc(d.message_ar)}</p>`}catch(e){$('#resetout').innerHTML=`<div class="err">${esc(e.message_ar||'رمز غير صالح')}</div>`}}
+async function setupMfa(){try{let d=await api('/api/security/mfa/setup',{method:'POST',body:{password:$('#mfapw').value}});
+$('#mfaout').innerHTML=`<p>أضف هذا السر لتطبيق المصادقة (يعرض مرة واحدة):</p><p><code>${esc(d.secret)}</code></p>
+<p class="muted" style="word-break:break-all">${esc(d.otpauth_uri)}</p>
+<input id="mfaconfirm" placeholder="رمز من التطبيق"><button class="primary" onclick="confirmMfa()">تأكيد التفعيل</button>`}
+catch(e){$('#mfaerr').innerHTML=`<div class="err">${esc(e.message_ar||'تعذر')}</div>`}}
+async function confirmMfa(){try{let d=await api('/api/security/mfa/confirm',{method:'POST',body:{code:$('#mfaconfirm').value}});
+alert(d.message_ar+'\n'+d.recovery_codes.join('\n'));render()}catch(e){$('#mfaerr').innerHTML=`<div class="err">${esc(e.message_ar||'رمز غير صحيح')}</div>`}}
+async function disableMfa(){try{await api('/api/security/mfa/disable',{method:'POST',body:{password:$('#mfapw').value,code:$('#mfacode').value}});render()}
+catch(e){$('#mfaerr').innerHTML=`<div class="err">${esc(e.message_ar||'تعذر')}</div>`}}
+async function regenRecovery(){try{let d=await api('/api/security/mfa/recovery-codes',{method:'POST',body:{password:$('#mfapw').value,code:$('#mfacode').value}});
+alert(d.message_ar+'\n'+d.recovery_codes.join('\n'));render()}catch(e){$('#mfaerr').innerHTML=`<div class="err">${esc(e.message_ar||'تعذر')}</div>`}}
+async function changePassword(){try{let d=await api('/api/security/password',{method:'POST',body:{current_password:$('#curpw').value,new_password:$('#newpw').value}});alert(d.message_ar);render()}
+catch(e){alert(e.message_ar||'تعذر')}}
+async function revokeSession(id){await api('/api/security/sessions/revoke',{method:'POST',body:{session_id:id}});render()}
+async function revokeOthers(){await api('/api/security/sessions/revoke',{method:'POST',body:{others:true}});render()}
 async function openConv(id){let d=await api('/api/conversations/'+id);$('#conv'+id).innerHTML=d.messages.map(m=>`<div class="msg ${esc(m.sender)}">${esc(m.body)}</div>`).join('')+
 `<input id="reply${id}" placeholder="رد الموظف"><button onclick="reply(${id})">إرسال الرد</button>`}
 async function takeover(id){try{await api(`/api/conversations/${id}/takeover`,{method:'POST',body:{}});render()}catch(e){alert(e.message_ar)}}
