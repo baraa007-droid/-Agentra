@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8765 AGENTRA_DB=/data/agentra.db
 WORKDIR /app
-COPY server.py providers.py ./
+COPY server.py providers.py integrations.py ./
 COPY static ./static
 COPY eval ./eval
 COPY tests ./tests
