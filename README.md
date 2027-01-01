@@ -79,3 +79,7 @@ python3 tests/test_production.py  # PASS 5/5
 - **دفع عام**: `POST /api/invoices/{id}/checkout` ينشئ جلسة hosted checkout بعقد `POST {PAYMENT_API_BASE_URL}/checkout/sessions` مع Idempotency-Key؛ webhook موقّع HMAC في `X-Agentra-Payment-Signature`، ولا تصبح الفاتورة مدفوعة إلا بعد مطابقة الشركة والمبلغ والعملة. تكرار الحدث idempotent والمبلغ المخالف مرفوض.
 - **معرفة PDF/DOCX وبحث دلالي محلي**: رفع حتى 1MB، استخراج DOCX آمن من `word/document.xml` مع حدود توسع، واستخراج PDF نصي محدود بمكتبة قياسية (لا OCR للصور)، مسودة ونشر بشري، وبحث هجين لفظي + hashing embedding محلي قابل للاستبدال بـpgvector.
 - اختبارات محاكاة HTTP محلية فقط: `python3 tests/test_integrations.py` — **PASS 5/5**، بلا مفاتيح أو إرسال أو دفع حقيقي.
+
+- تدقيق أمني: `python3 tests/test_security_audit.py` — **PASS 8/8** (ملكية محادثة/عرض، تجزئة رموز، CSRF/Origin، logout، JSON مشوه، قنابل PDF/DOCX). المجموع الحالي **67/67**.
+
+- مصادقة ومراقبة: إعادة تعيين كلمة سر برمز أحادي الاستعمال منتهٍ ومجزأ دون كشف وجود الحساب (توصيل SMTP/webhook موقّع عند الإعداد)، MFA TOTP اختياري مع رموز استرداد مجزأة، سياسة جلسات (انتهاء/خمول/حد أقصى/إلغاء)، `GET /ready` بفحص قاعدة، `GET /api/metrics` محمية، وتنبيه webhook اختياري موقّع. اختبار `python3 tests/test_auth_monitoring.py` — **PASS 13/13**؛ المجموع **67/67**.

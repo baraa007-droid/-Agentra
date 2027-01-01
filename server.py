@@ -10,10 +10,10 @@ import base64, hashlib, hmac, json, logging, os, re, secrets, sqlite3, sys, thre
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from providers import get_provider
-from integrations import WhatsAppCloudAdapter, PaymentAdapter, extract_docx, extract_pdf, embed_text, semantic_score
+from integrations import WhatsAppCloudAdapter, PaymentAdapter, extract_docx, extract_pdf, embed_text, semantic_score, signed_webhook_post, send_smtp_email
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote as url_quote
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 LOGGER = logging.getLogger("agentra")
@@ -39,6 +39,29 @@ class RuntimeConfig:
     initial_branch_name: str = "الفرع الرئيسي"
     initial_timezone: str = "Asia/Gaza"
     initial_resource_name: str = "RESOURCE-1"
+    session_ttl_hours: int = 12
+    session_idle_minutes: int = 60
+    session_max_per_user: int = 5
+    password_reset_ttl_minutes: int = 30
+    password_reset_webhook_url: str = ""
+    password_reset_webhook_secret: str = field(default="", repr=False)
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = field(default="", repr=False)
+    smtp_from: str = ""
+    smtp_use_tls: bool = True
+    metrics_token: str = field(default="", repr=False)
+    alert_webhook_url: str = ""
+    alert_webhook_secret: str = field(default="", repr=False)
+
+    @property
+    def password_reset_delivery(self):
+        if self.smtp_host and self.smtp_from:
+            return "smtp"
+        if self.password_reset_webhook_url:
+            return "webhook"
+        return "none"
 
     @property
     def production(self):
@@ -59,6 +82,20 @@ def _parse_bool(env, name, default, errors):
         return False
     errors.append(f"{name} must be true or false")
     return default
+
+def _parse_int(env, name, default, lo, hi, errors):
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        errors.append(f"{name} must be an integer between {lo} and {hi}")
+        return default
+    if not lo <= value <= hi:
+        errors.append(f"{name} must be an integer between {lo} and {hi}")
+        return default
+    return value
 
 def load_config(env=None):
     env = os.environ if env is None else env
@@ -87,7 +124,8 @@ def load_config(env=None):
         present = [n for n in names if env.get(n, "").strip()]
         if present and len(present) != len(names):
             errors.append(f"{group} integration is partially configured; set all of: " + ", ".join(names))
-    for name in ("AGENTRA_AI_BASE_URL", "WHATSAPP_GRAPH_BASE_URL", "PAYMENT_API_BASE_URL"):
+    for name in ("AGENTRA_AI_BASE_URL", "WHATSAPP_GRAPH_BASE_URL", "PAYMENT_API_BASE_URL",
+                 "AGENTRA_PASSWORD_RESET_WEBHOOK_URL", "AGENTRA_ALERT_WEBHOOK_URL"):
         value = env.get(name, "").strip()
         if value and not (value.startswith("https://") or value.startswith("http://127.0.0.1") or value.startswith("http://localhost")):
             errors.append(f"{name} must use https (http allowed only for localhost tests)")
@@ -142,6 +180,29 @@ def load_config(env=None):
         classes = sum(bool(re.search(p, password)) for p in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]"))
         if password and (len(password) < 14 or classes < 3 or password.lower() in weak):
             errors.append("AGENTRA_INITIAL_OWNER_PASSWORD must be at least 14 characters across 3 character classes and not a known demo password")
+    session_ttl = _parse_int(env, "AGENTRA_SESSION_TTL_HOURS", 12, 1, 72, errors)
+    session_idle = _parse_int(env, "AGENTRA_SESSION_IDLE_MINUTES", 60, 5, 1440, errors)
+    session_max = _parse_int(env, "AGENTRA_SESSION_MAX_PER_USER", 5, 1, 20, errors)
+    reset_ttl = _parse_int(env, "AGENTRA_PASSWORD_RESET_TTL_MINUTES", 30, 5, 120, errors)
+    if production and session_ttl > 24:
+        errors.append("AGENTRA_SESSION_TTL_HOURS must not exceed 24 in production")
+    if session_idle > session_ttl * 60:
+        errors.append("AGENTRA_SESSION_IDLE_MINUTES must not exceed the session TTL")
+    smtp = {
+        "smtp_host": env.get("AGENTRA_SMTP_HOST", "").strip(),
+        "smtp_username": env.get("AGENTRA_SMTP_USERNAME", "").strip(),
+        "smtp_password": env.get("AGENTRA_SMTP_PASSWORD", ""),
+        "smtp_from": env.get("AGENTRA_SMTP_FROM", "").strip(),
+    }
+    if any(smtp.values()) and not (smtp["smtp_host"] and smtp["smtp_from"]):
+        errors.append("SMTP delivery requires AGENTRA_SMTP_HOST and AGENTRA_SMTP_FROM")
+    if bool(smtp["smtp_username"]) != bool(smtp["smtp_password"]):
+        errors.append("AGENTRA_SMTP_USERNAME and AGENTRA_SMTP_PASSWORD must be set together")
+    smtp_port = _parse_int(env, "AGENTRA_SMTP_PORT", 587, 1, 65535, errors)
+    smtp_tls = _parse_bool(env, "AGENTRA_SMTP_USE_TLS", True, errors)
+    metrics_token = env.get("AGENTRA_METRICS_TOKEN", "").strip()
+    if production and metrics_token and len(metrics_token) < 32:
+        errors.append("AGENTRA_METRICS_TOKEN must be at least 32 characters in production")
     timezone_name = env.get("AGENTRA_INITIAL_TIMEZONE", "Asia/Gaza").strip() or "Asia/Gaza"
     try:
         from zoneinfo import ZoneInfo
@@ -157,7 +218,14 @@ def load_config(env=None):
         initial_branch_name=env.get("AGENTRA_INITIAL_BRANCH_NAME", "الفرع الرئيسي").strip() or "الفرع الرئيسي",
         initial_timezone=timezone_name,
         initial_resource_name=env.get("AGENTRA_INITIAL_RESOURCE_NAME", "RESOURCE-1").strip() or "RESOURCE-1",
-        **initial,
+        session_ttl_hours=session_ttl, session_idle_minutes=session_idle,
+        session_max_per_user=session_max, password_reset_ttl_minutes=reset_ttl,
+        password_reset_webhook_url=env.get("AGENTRA_PASSWORD_RESET_WEBHOOK_URL", "").strip(),
+        password_reset_webhook_secret=env.get("AGENTRA_PASSWORD_RESET_WEBHOOK_SECRET", ""),
+        smtp_port=smtp_port, smtp_use_tls=smtp_tls, metrics_token=metrics_token,
+        alert_webhook_url=env.get("AGENTRA_ALERT_WEBHOOK_URL", "").strip(),
+        alert_webhook_secret=env.get("AGENTRA_ALERT_WEBHOOK_SECRET", ""),
+        **smtp, **initial,
     )
 
 _CONFIG_CACHE = {}
@@ -169,7 +237,12 @@ def get_config():
             "AGENTRA_INITIAL_TIMEZONE", "AGENTRA_INITIAL_RESOURCE_NAME", "AGENTRA_AI_API_KEY", "OPENAI_API_KEY",
             "AGENTRA_AI_MODEL", "AGENTRA_AI_BASE_URL", "WHATSAPP_ACCESS_TOKEN", "WHATSAPP_PHONE_NUMBER_ID",
             "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN", "WHATSAPP_TENANT_SLUG", "WHATSAPP_GRAPH_BASE_URL",
-            "PAYMENT_API_KEY", "PAYMENT_WEBHOOK_SECRET", "PAYMENT_API_BASE_URL")
+            "PAYMENT_API_KEY", "PAYMENT_WEBHOOK_SECRET", "PAYMENT_API_BASE_URL",
+            "AGENTRA_SESSION_TTL_HOURS", "AGENTRA_SESSION_IDLE_MINUTES", "AGENTRA_SESSION_MAX_PER_USER",
+            "AGENTRA_PASSWORD_RESET_TTL_MINUTES", "AGENTRA_PASSWORD_RESET_WEBHOOK_URL",
+            "AGENTRA_PASSWORD_RESET_WEBHOOK_SECRET", "AGENTRA_SMTP_HOST", "AGENTRA_SMTP_PORT",
+            "AGENTRA_SMTP_USERNAME", "AGENTRA_SMTP_PASSWORD", "AGENTRA_SMTP_FROM", "AGENTRA_SMTP_USE_TLS",
+            "AGENTRA_METRICS_TOKEN", "AGENTRA_ALERT_WEBHOOK_URL", "AGENTRA_ALERT_WEBHOOK_SECRET")
     signature = tuple(os.environ.get(k, "") for k in keys)
     if signature not in _CONFIG_CACHE:
         _CONFIG_CACHE.clear()
@@ -297,6 +370,9 @@ CREATE TABLE IF NOT EXISTS usage_events(id INTEGER PRIMARY KEY, tenant_id INTEGE
 CREATE TABLE IF NOT EXISTS recommendations(id INTEGER PRIMARY KEY, tenant_id INTEGER, kind TEXT, title TEXT, detail TEXT, evidence TEXT, fingerprint TEXT, status TEXT DEFAULT 'draft', reviewed_by INTEGER, review_reason TEXT, created_at TEXT, updated_at TEXT, UNIQUE(tenant_id, fingerprint));
 CREATE TABLE IF NOT EXISTS kb_chunks(id INTEGER PRIMARY KEY, tenant_id INTEGER, source_id INTEGER, chunk_index INTEGER, content TEXT, tokens TEXT, embedding TEXT, UNIQUE(tenant_id, source_id, chunk_index));
 CREATE TABLE IF NOT EXISTS payment_attempts(id INTEGER PRIMARY KEY, tenant_id INTEGER, invoice_id INTEGER, provider TEXT DEFAULT 'generic', provider_checkout_id TEXT, checkout_url TEXT, idempotency_key TEXT, amount_minor INTEGER, currency TEXT, status TEXT, created_at TEXT, updated_at TEXT, UNIQUE(tenant_id, idempotency_key));
+CREATE TABLE IF NOT EXISTS password_reset_tokens(id INTEGER PRIMARY KEY, user_id INTEGER, token_hash TEXT UNIQUE, expires_at TEXT, used_at TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS mfa_challenges(id INTEGER PRIMARY KEY, user_id INTEGER, token_hash TEXT UNIQUE, expires_at TEXT, attempts INTEGER DEFAULT 0, used_at TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS mfa_recovery_codes(id INTEGER PRIMARY KEY, user_id INTEGER, code_hash TEXT, used_at TEXT, created_at TEXT, UNIQUE(user_id, code_hash));
 CREATE TABLE IF NOT EXISTS payment_events(id INTEGER PRIMARY KEY, tenant_id INTEGER, provider_event_id TEXT, invoice_id INTEGER, event_type TEXT, amount_minor INTEGER, currency TEXT, status TEXT, created_at TEXT, UNIQUE(tenant_id, provider_event_id));
 """
 
@@ -309,6 +385,191 @@ def db():
 def audit(conn, tenant_id, actor, action, entity, entity_id, detail=""):
     conn.execute("INSERT INTO audit_log(tenant_id,actor,action,entity,entity_id,detail,created_at) VALUES(?,?,?,?,?,?,?)",
                  (tenant_id, actor, action, entity, entity_id, redact(detail), iso(now())))
+
+
+# ---------- metrics & alerting (in-process; scrape /api/metrics) ----------
+METRICS = {"started_at": time.time(), "requests": 0, "status_2xx": 0, "status_4xx": 0,
+           "status_5xx": 0, "login_success": 0, "login_failure": 0, "mfa_failure": 0,
+           "password_reset_requested": 0, "password_reset_completed": 0,
+           "password_reset_delivery_failed": 0, "unhandled_errors": 0,
+           "last_error_type": None, "last_error_at": None}
+METRICS_LOCK = threading.Lock()
+_ALERT_LAST = {}
+
+def metric_inc(name, amount=1):
+    with METRICS_LOCK:
+        METRICS[name] = METRICS.get(name, 0) + amount
+
+def send_alert(event, detail=""):
+    """Best-effort signed alert webhook with per-event cooldown.
+
+    Never blocks the request path and never includes secrets or customer
+    content; detail is redacted before sending.
+    """
+    config = get_config()
+    if not config.alert_webhook_url:
+        return False
+    with METRICS_LOCK:
+        last = _ALERT_LAST.get(event, 0)
+        if time.time() - last < 300:
+            return False
+        _ALERT_LAST[event] = time.time()
+    payload = {"event": event, "service": "agentra", "environment": config.environment,
+               "detail": redact(detail), "at": iso(now())}
+    def _send():
+        try:
+            signed_webhook_post(config.alert_webhook_url, payload,
+                                config.alert_webhook_secret, timeout=3, event=event)
+        except Exception as exc:
+            log_event(logging.WARNING, "alert_delivery_failed", event_name=event,
+                      error_type=type(exc).__name__)
+    threading.Thread(target=_send, daemon=True).start()
+    return True
+
+def password_policy_ok(password):
+    classes = sum(bool(re.search(pat, password)) for pat in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]"))
+    return 12 <= len(password) <= 1024 and classes >= 3
+
+def verify_user_password(user, password):
+    iterations = user["pw_iterations"] if "pw_iterations" in user.keys() and user["pw_iterations"] else 60_000
+    _, digest = hash_pw(password, user["salt"], iterations)
+    return hmac.compare_digest(digest, user["pw_hash"]), iterations
+
+# ---------- TOTP MFA (RFC 6238, stdlib only) ----------
+def _mfa_key():
+    return hashlib.sha256((get_config().session_secret + "|agentra-mfa-v1").encode()).digest()
+
+def encrypt_secret(plaintext):
+    """Encrypt-then-MAC with an HMAC keystream; key derives from SESSION_SECRET.
+
+    Rotating SESSION_SECRET therefore requires MFA re-enrolment (documented).
+    """
+    nonce = secrets.token_bytes(16)
+    data = plaintext.encode()
+    key = _mfa_key()
+    stream = b""
+    counter = 0
+    while len(stream) < len(data):
+        stream += hmac.new(key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        counter += 1
+    cipher = bytes(a ^ b for a, b in zip(data, stream))
+    tag = hmac.new(key, b"tag|" + nonce + cipher, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(nonce + tag + cipher).decode()
+
+def decrypt_secret(encoded):
+    try:
+        raw = base64.urlsafe_b64decode(str(encoded).encode())
+        nonce, tag, cipher = raw[:16], raw[16:48], raw[48:]
+        key = _mfa_key()
+        expected = hmac.new(key, b"tag|" + nonce + cipher, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected):
+            return None
+        stream = b""
+        counter = 0
+        while len(stream) < len(cipher):
+            stream += hmac.new(key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+            counter += 1
+        return bytes(a ^ b for a, b in zip(cipher, stream)).decode()
+    except Exception:
+        return None
+
+def totp_code(secret_b32, counter):
+    key = base64.b32decode(secret_b32)
+    digest = hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{value % 1_000_000:06d}"
+
+def verify_totp(conn, user, code, secret_b32=None):
+    """Verify a TOTP code with +-1 step window and replay prevention."""
+    code = re.sub(r"\s", "", str(code or ""))
+    if not re.fullmatch(r"\d{6}", code):
+        return False
+    if secret_b32 is None:
+        if not user["mfa_secret_enc"]:
+            return False
+        secret_b32 = decrypt_secret(user["mfa_secret_enc"])
+        if not secret_b32:
+            return False
+    current = int(time.time()) // 30
+    last = user["mfa_last_counter"] if "mfa_last_counter" in user.keys() and user["mfa_last_counter"] is not None else -1
+    for counter in (current - 1, current, current + 1):
+        if counter <= last:
+            continue
+        if hmac.compare_digest(totp_code(secret_b32, counter), code):
+            conn.execute("UPDATE users SET mfa_last_counter=? WHERE id=?", (counter, user["id"]))
+            return True
+    return False
+
+def recovery_code_hash(code):
+    normalized = re.sub(r"[^A-Z2-7]", "", str(code or "").upper())
+    return hmac.new(get_config().session_secret.encode(),
+                    ("recovery|" + normalized).encode(), hashlib.sha256).hexdigest()
+
+def consume_recovery_code(conn, user_id, code):
+    if len(re.sub(r"[^A-Z2-7]", "", str(code or "").upper())) < 12:
+        return False
+    cur = conn.execute(
+        "UPDATE mfa_recovery_codes SET used_at=? WHERE user_id=? AND code_hash=? AND used_at IS NULL",
+        (iso(now()), user_id, recovery_code_hash(code)))
+    return cur.rowcount == 1
+
+def issue_recovery_codes(conn, user_id):
+    conn.execute("DELETE FROM mfa_recovery_codes WHERE user_id=?", (user_id,))
+    codes = []
+    for _ in range(10):
+        raw = base64.b32encode(secrets.token_bytes(10)).decode().rstrip("=")
+        code = "-".join(raw[i:i + 4] for i in range(0, 16, 4))
+        codes.append(code)
+        conn.execute("INSERT INTO mfa_recovery_codes(user_id,code_hash,created_at) VALUES(?,?,?)",
+                     (user_id, recovery_code_hash(code), iso(now())))
+    return codes
+
+def verify_second_factor(conn, user, code):
+    return verify_totp(conn, user, code) or consume_recovery_code(conn, user["id"], code)
+
+# ---------- session policy ----------
+def create_session(conn, user, auth_method="password", ip="", user_agent=""):
+    config = get_config()
+    current = now()
+    idle_cutoff = iso(current - timedelta(minutes=config.session_idle_minutes))
+    conn.execute("DELETE FROM sessions WHERE expires_at<=? OR (last_seen_at IS NOT NULL AND last_seen_at<=?)",
+                 (iso(current), idle_cutoff))
+    rows = conn.execute("SELECT token FROM sessions WHERE user_id=? ORDER BY COALESCE(created_at,'') ASC",
+                        (user["id"],)).fetchall()
+    excess = len(rows) - (config.session_max_per_user - 1)
+    for row in rows[:max(excess, 0)]:
+        conn.execute("DELETE FROM sessions WHERE token=?", (row["token"],))
+    token = secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO sessions(token,user_id,expires_at,session_id,created_at,last_seen_at,auth_method,ip_hash,user_agent_hash)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (session_digest(token), user["id"], iso(current + timedelta(hours=config.session_ttl_hours)),
+         secrets.token_urlsafe(12), iso(current), iso(current), auth_method,
+         token_hash(ip) if ip else None, token_hash(user_agent) if user_agent else None))
+    return token
+
+def deliver_password_reset(email, token, expires_at):
+    """Deliver a reset token via SMTP or signed webhook. Raises on failure."""
+    config = get_config()
+    if config.password_reset_delivery == "smtp":
+        body = ("تم طلب إعادة تعيين كلمة سر حسابك في Agentra.\n"
+                f"رمز إعادة التعيين (صالح حتى {expires_at}، مرة واحدة):\n{token}\n"
+                "إن لم تطلب ذلك تجاهل هذه الرسالة؛ لن تتغير كلمة السر دون الرمز.")
+        return send_smtp_email(config.smtp_host, config.smtp_port, config.smtp_username,
+                               config.smtp_password, config.smtp_from, email,
+                               "Agentra — إعادة تعيين كلمة السر", body,
+                               use_tls=config.smtp_use_tls)
+    if config.password_reset_delivery == "webhook":
+        status, _ = signed_webhook_post(
+            config.password_reset_webhook_url,
+            {"event": "password_reset", "email": email, "token": token,
+             "expires_at": expires_at},
+            config.password_reset_webhook_secret, timeout=5, event="password_reset")
+        if status >= 300:
+            raise RuntimeError(f"reset_webhook_http_{status}")
+        return True
+    raise RuntimeError("password_reset_delivery_not_configured")
 
 DEMO_EMAILS = {
     "owner@agentra.local", "manager@agentra.local", "staff@agentra.local",
@@ -473,6 +734,16 @@ def init_db():
         ("kb_sources", "content_hash", "ALTER TABLE kb_sources ADD COLUMN content_hash TEXT"),
         ("kb_chunks", "embedding", "ALTER TABLE kb_chunks ADD COLUMN embedding TEXT"),
         ("conversations", "access_token_hash", "ALTER TABLE conversations ADD COLUMN access_token_hash TEXT"),
+        ("users", "mfa_secret_enc", "ALTER TABLE users ADD COLUMN mfa_secret_enc TEXT"),
+        ("users", "mfa_pending_secret_enc", "ALTER TABLE users ADD COLUMN mfa_pending_secret_enc TEXT"),
+        ("users", "mfa_enabled_at", "ALTER TABLE users ADD COLUMN mfa_enabled_at TEXT"),
+        ("users", "mfa_last_counter", "ALTER TABLE users ADD COLUMN mfa_last_counter INTEGER DEFAULT -1"),
+        ("sessions", "session_id", "ALTER TABLE sessions ADD COLUMN session_id TEXT"),
+        ("sessions", "created_at", "ALTER TABLE sessions ADD COLUMN created_at TEXT"),
+        ("sessions", "last_seen_at", "ALTER TABLE sessions ADD COLUMN last_seen_at TEXT"),
+        ("sessions", "auth_method", "ALTER TABLE sessions ADD COLUMN auth_method TEXT DEFAULT 'password'"),
+        ("sessions", "ip_hash", "ALTER TABLE sessions ADD COLUMN ip_hash TEXT"),
+        ("sessions", "user_agent_hash", "ALTER TABLE sessions ADD COLUMN user_agent_hash TEXT"),
     ]:
         assert re.fullmatch(r"[a-z_]+", table)  # internal allowlisted identifier only
         existing = [r["name"] for r in conn.execute("PRAGMA table_info(" + table + ")")]
@@ -493,6 +764,12 @@ def init_db():
         elif not re.fullmatch(r"[0-9a-f]{64}", bk["booking_token"]):
             conn.execute("UPDATE bookings SET booking_token=? WHERE id=?", (token_hash(bk["booking_token"]), bk["id"]))
     conn.execute("DELETE FROM sessions WHERE expires_at<=?", (iso(now()),))
+    for row in conn.execute("SELECT token,expires_at FROM sessions WHERE session_id IS NULL OR created_at IS NULL OR last_seen_at IS NULL").fetchall():
+        created = iso(parse_iso(row["expires_at"]) - timedelta(hours=config.session_ttl_hours))
+        conn.execute("UPDATE sessions SET session_id=COALESCE(session_id,?), created_at=COALESCE(created_at,?), last_seen_at=COALESCE(last_seen_at,?) WHERE token=?",
+                     (secrets.token_urlsafe(12), created, iso(now()), row["token"]))
+    conn.execute("DELETE FROM password_reset_tokens WHERE expires_at<=? OR used_at IS NOT NULL", (iso(now() - timedelta(days=1)),))
+    conn.execute("DELETE FROM mfa_challenges WHERE expires_at<=?", (iso(now()),))
     for src in conn.execute("SELECT id,tenant_id,content FROM kb_sources"):
         if not conn.execute("SELECT 1 FROM kb_chunks WHERE tenant_id=? AND source_id=?", (src["tenant_id"], src["id"])).fetchone():
             index_kb_source(conn, src["tenant_id"], src["id"], src["content"] or "")
@@ -605,15 +882,27 @@ class Handler(BaseHTTPRequestHandler):
     def auth(self, conn):
         header = self.headers.get("Authorization") or ""
         tok = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        self._session_digest = None
         if not tok:
             return None
-        row = conn.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>?",
-                           (session_digest(tok), iso(now()))).fetchone()
-        if row or get_config().production:
-            return row
-        # Development-only compatibility for sessions issued before digest storage.
-        return conn.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>?",
-                            (tok, iso(now()))).fetchone()
+        config = get_config()
+        idle_cutoff = iso(now() - timedelta(minutes=config.session_idle_minutes))
+        query = ("SELECT u.*, s.session_id AS _session_id, s.last_seen_at AS _last_seen_at, s.token AS _session_token "
+                 "FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>? "
+                 "AND (s.last_seen_at IS NULL OR s.last_seen_at>?)")
+        row = conn.execute(query, (session_digest(tok), iso(now()), idle_cutoff)).fetchone()
+        if not row and not config.production:
+            # Development-only compatibility for sessions issued before digest storage.
+            row = conn.execute(query, (tok, iso(now()), idle_cutoff)).fetchone()
+        if not row:
+            return None
+        self._session_digest = row["_session_token"]
+        self._session_id = row["_session_id"]
+        last_seen = row["_last_seen_at"]
+        if not last_seen or parse_iso(last_seen) < now() - timedelta(seconds=60):
+            conn.execute("UPDATE sessions SET last_seen_at=? WHERE token=?", (iso(now()), row["_session_token"]))
+            conn.commit()
+        return row
 
     def require(self, conn, roles=None):
         user = self.auth(conn)
@@ -637,6 +926,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._route(method)
         finally:
+            metric_inc("requests")
+            metric_inc("status_2xx" if self._status < 300 else
+                       "status_4xx" if self._status < 500 else "status_5xx")
             # Path only: never log query strings, bodies, headers, tokens, or customer content.
             log_event(logging.INFO, "http_request", method=method,
                       path=urlparse(self.path).path, status=self._status,
@@ -662,7 +954,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(403, {"error": "cross_origin_forbidden"})
             if (self.headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
                 return self.send_json(403, {"error": "cross_origin_forbidden"})
-        group = "login" if path == "/api/login" else "webhook" if "webhook" in path else "public" if path.startswith("/api/public") else "general"
+        group = "login" if path in ("/api/login", "/api/login/mfa", "/api/password-reset/request", "/api/password-reset/confirm") else "webhook" if "webhook" in path else "public" if path.startswith("/api/public") else "general"
         client_ip = self.client_address[0]
         if os.environ.get("AGENTRA_TRUST_PROXY", "").lower() in {"1", "true", "yes"}:
             forwarded = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
@@ -680,8 +972,13 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_json(422, {"error": "invalid_json", "message_ar": "بيانات JSON غير صالحة"})
         except Exception as e:  # never leak internals to clients or logs
+            metric_inc("unhandled_errors")
+            with METRICS_LOCK:
+                METRICS["last_error_type"] = type(e).__name__
+                METRICS["last_error_at"] = iso(now())
             log_event(logging.ERROR, "unhandled_error", method=method, path=path,
                       error_type=type(e).__name__, detail=redact(str(e)))
+            send_alert("unhandled_error", f"{method} {path} {type(e).__name__}")
             self.send_json(500, {"error": "internal", "message_ar": "حدث خطأ داخلي", "detail": "redacted"})
 
     def dispatch(self, conn, method, path, qs):
@@ -691,6 +988,137 @@ class Handler(BaseHTTPRequestHandler):
             config = get_config()
             return self.send_json(200, {"status": "ok", "service": "agentra-mvp",
                                         "environment": config.environment, "demo_mode": config.demo_mode})
+        if path == "/ready" and method == "GET":
+            config = get_config()
+            checks = {}
+            try:
+                conn.execute("SELECT COUNT(*) FROM tenants").fetchone()
+                conn.execute("SELECT COUNT(*) FROM users").fetchone()
+                checks["database"] = "ok"
+            except Exception as exc:
+                checks["database"] = "error"
+                log_event(logging.ERROR, "readiness_failed", error_type=type(exc).__name__)
+                send_alert("readiness_failed", type(exc).__name__)
+            ready = all(v == "ok" for v in checks.values())
+            return self.send_json(200 if ready else 503, {
+                "status": "ready" if ready else "not_ready", "service": "agentra-mvp",
+                "environment": config.environment, "demo_mode": config.demo_mode,
+                "checks": checks,
+                "password_reset_delivery": config.password_reset_delivery,
+                "alert_webhook_configured": bool(config.alert_webhook_url),
+                "uptime_seconds": round(time.time() - METRICS["started_at"], 1)})
+        if path == "/api/metrics" and method == "GET":
+            config = get_config()
+            header = self.headers.get("Authorization") or ""
+            supplied = header[7:].strip() if header.lower().startswith("bearer ") else ""
+            via_token = bool(config.metrics_token) and hmac.compare_digest(supplied, config.metrics_token)
+            if not via_token:
+                user = self.require(conn, {"owner", "auditor"})
+                if not user:
+                    return
+            with METRICS_LOCK:
+                snapshot = dict(METRICS)
+            snapshot["uptime_seconds"] = round(time.time() - snapshot.pop("started_at"), 1)
+            try:
+                snapshot["active_sessions"] = conn.execute(
+                    "SELECT COUNT(*) c FROM sessions WHERE expires_at>?", (iso(now()),)).fetchone()["c"]
+                snapshot["database"] = "ok"
+            except Exception:
+                snapshot["database"] = "error"
+            snapshot.update({"environment": config.environment, "demo_mode": config.demo_mode,
+                             "password_reset_delivery": config.password_reset_delivery,
+                             "alert_webhook_configured": bool(config.alert_webhook_url),
+                             "session_policy": {"ttl_hours": config.session_ttl_hours,
+                                                "idle_minutes": config.session_idle_minutes,
+                                                "max_per_user": config.session_max_per_user}})
+            return self.send_json(200, snapshot)
+        if path == "/api/password-reset/request" and method == "POST":
+            b = self.body_json()
+            email = str(b.get("email", "")).strip().lower()[:254]
+            metric_inc("password_reset_requested")
+            generic = {"ok": True, "message_ar": "إن وجد حساب بهذا البريد فسيصل رمز إعادة تعيين صالح مرة واحدة لفترة قصيرة"}
+            user = conn.execute("SELECT * FROM users WHERE lower(email)=?", (email,)).fetchone() if email else None
+            if not user:
+                hash_pw(secrets.token_urlsafe(16), "0" * 32, PW_ITERATIONS)  # timing equalization
+                return self.send_json(202, generic)
+            config = get_config()
+            token = secrets.token_urlsafe(32)
+            expires = iso(now() + timedelta(minutes=config.password_reset_ttl_minutes))
+            conn.execute("UPDATE password_reset_tokens SET used_at=? WHERE user_id=? AND used_at IS NULL",
+                         (iso(now()), user["id"]))
+            conn.execute("INSERT INTO password_reset_tokens(user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?)",
+                         (user["id"], session_digest("reset|" + token), expires, iso(now())))
+            audit(conn, user["tenant_id"], "system", "auth.password_reset_requested", "user", user["id"])
+            conn.commit()
+            try:
+                deliver_password_reset(user["email"], token, expires)
+            except Exception as exc:
+                conn.execute("UPDATE password_reset_tokens SET used_at=? WHERE token_hash=?",
+                             (iso(now()), session_digest("reset|" + token)))
+                conn.commit()
+                metric_inc("password_reset_delivery_failed")
+                log_event(logging.ERROR, "password_reset_delivery_failed",
+                          error_type=type(exc).__name__, detail=redact(str(exc)))
+                send_alert("password_reset_delivery_failed", type(exc).__name__)
+            return self.send_json(202, generic)
+        if path == "/api/password-reset/confirm" and method == "POST":
+            b = self.body_json()
+            token = str(b.get("token", ""))[:512]
+            new_password = str(b.get("new_password", ""))[:1024]
+            if not password_policy_ok(new_password):
+                return self.send_json(422, {"error": "weak_password",
+                                            "message_ar": "كلمة السر الجديدة 12+ حرفاً وبثلاث فئات على الأقل"})
+            row = conn.execute("SELECT * FROM password_reset_tokens WHERE token_hash=?",
+                               (session_digest("reset|" + token),)).fetchone() if token else None
+            if not row or row["used_at"] or parse_iso(row["expires_at"]) <= now():
+                return self.send_json(400, {"error": "invalid_or_expired_token",
+                                            "message_ar": "رمز إعادة التعيين غير صالح أو منتهٍ، اطلب رمزاً جديداً"})
+            cur = conn.execute("UPDATE password_reset_tokens SET used_at=? WHERE id=? AND used_at IS NULL",
+                               (iso(now()), row["id"]))
+            if cur.rowcount != 1:
+                conn.rollback()
+                return self.send_json(400, {"error": "invalid_or_expired_token",
+                                            "message_ar": "رمز إعادة التعيين غير صالح أو منتهٍ، اطلب رمزاً جديداً"})
+            user = conn.execute("SELECT * FROM users WHERE id=?", (row["user_id"],)).fetchone()
+            salt, digest = hash_pw(new_password)
+            conn.execute("UPDATE users SET salt=?, pw_hash=?, pw_iterations=? WHERE id=?",
+                         (salt, digest, PW_ITERATIONS, user["id"]))
+            conn.execute("UPDATE password_reset_tokens SET used_at=? WHERE user_id=? AND used_at IS NULL",
+                         (iso(now()), user["id"]))
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
+            conn.execute("DELETE FROM mfa_challenges WHERE user_id=?", (user["id"],))
+            audit(conn, user["tenant_id"], user["email"], "auth.password_reset_completed", "user", user["id"])
+            conn.commit()
+            metric_inc("password_reset_completed")
+            return self.send_json(200, {"ok": True,
+                                        "message_ar": "تم تعيين كلمة سر جديدة وأُلغيت كل الجلسات السابقة، سجل الدخول مجدداً"})
+        if path == "/api/login/mfa" and method == "POST":
+            b = self.body_json()
+            challenge = str(b.get("challenge_token", ""))[:512]
+            code = str(b.get("code", ""))[:64]
+            row = conn.execute("SELECT * FROM mfa_challenges WHERE token_hash=?",
+                               (session_digest("mfa|" + challenge),)).fetchone() if challenge else None
+            if not row or row["used_at"] or parse_iso(row["expires_at"]) <= now() or row["attempts"] >= 5:
+                return self.send_json(401, {"error": "invalid_mfa_challenge",
+                                            "message_ar": "انتهت خطوة التحقق، سجل الدخول مجدداً"})
+            user = conn.execute("SELECT * FROM users WHERE id=?", (row["user_id"],)).fetchone()
+            if not user or not verify_second_factor(conn, user, code):
+                conn.execute("UPDATE mfa_challenges SET attempts=attempts+1 WHERE id=?", (row["id"],))
+                conn.commit()
+                metric_inc("mfa_failure")
+                record_login_failure((self.client_address[0], user["email"] if user else ""))
+                return self.send_json(401, {"error": "invalid_mfa_code",
+                                            "message_ar": "رمز التحقق غير صحيح"})
+            conn.execute("UPDATE mfa_challenges SET used_at=? WHERE id=?", (iso(now()), row["id"]))
+            tok = create_session(conn, user, "password+mfa", self.client_address[0],
+                                 self.headers.get("User-Agent", ""))
+            audit(conn, user["tenant_id"], user["email"], "auth.login_mfa", "user", user["id"])
+            conn.commit()
+            metric_inc("login_success")
+            t = conn.execute("SELECT * FROM tenants WHERE id=?", (user["tenant_id"],)).fetchone()
+            return self.send_json(200, {"token": tok,
+                                        "user": {"name": user["name"], "role": user["role"], "email": user["email"]},
+                                        "tenant": {"name": t["name"], "slug": t["slug"]}})
         if path == "/api/logout" and method == "POST":
             header = self.headers.get("Authorization") or ""
             tok = header[7:].strip() if header.lower().startswith("bearer ") else ""
@@ -711,21 +1139,34 @@ class Handler(BaseHTTPRequestHandler):
             if not u:
                 hash_pw(password, "0" * 32, PW_ITERATIONS)  # timing equalization
                 record_login_failure(failure_key)
+                metric_inc("login_failure")
                 return self.send_json(401, {"error": "invalid_credentials", "message_ar": "بيانات الدخول غير صحيحة"})
             iterations = u["pw_iterations"] if "pw_iterations" in u.keys() and u["pw_iterations"] else 60_000
             _, h = hash_pw(password, u["salt"], iterations)
             if not hmac.compare_digest(h, u["pw_hash"]):
                 record_login_failure(failure_key)
+                metric_inc("login_failure")
                 return self.send_json(401, {"error": "invalid_credentials", "message_ar": "بيانات الدخول غير صحيحة"})
             clear_login_failures(failure_key)
             conn.execute("DELETE FROM sessions WHERE expires_at<=?", (iso(now()),))
             if iterations < PW_ITERATIONS:  # transparent upgrade, demo passwords unchanged
                 salt, h = hash_pw(password)
                 conn.execute("UPDATE users SET salt=?, pw_hash=?, pw_iterations=? WHERE id=?", (salt, h, PW_ITERATIONS, u["id"]))
-            tok = secrets.token_urlsafe(32)
-            conn.execute("INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)", (session_digest(tok), u["id"], iso(now() + timedelta(hours=12))))
+            if u["mfa_enabled_at"] and u["mfa_secret_enc"]:
+                challenge = secrets.token_urlsafe(32)
+                conn.execute("DELETE FROM mfa_challenges WHERE user_id=? AND used_at IS NULL", (u["id"],))
+                conn.execute("INSERT INTO mfa_challenges(user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?)",
+                             (u["id"], session_digest("mfa|" + challenge),
+                              iso(now() + timedelta(minutes=5)), iso(now())))
+                audit(conn, u["tenant_id"], u["email"], "auth.mfa_challenge_issued", "user", u["id"])
+                conn.commit()
+                return self.send_json(200, {"mfa_required": True, "challenge_token": challenge,
+                                            "message_ar": "أدخل رمز تطبيق المصادقة أو رمز استرداد"})
+            tok = create_session(conn, u, "password", self.client_address[0],
+                                 self.headers.get("User-Agent", ""))
             audit(conn, u["tenant_id"], u["email"], "auth.login", "user", u["id"])
             conn.commit()
+            metric_inc("login_success")
             t = conn.execute("SELECT * FROM tenants WHERE id=?", (u["tenant_id"],)).fetchone()
             return self.send_json(200, {"token": tok, "user": {"name": u["name"], "role": u["role"], "email": u["email"]},
                                         "tenant": {"name": t["name"], "slug": t["slug"]}})
@@ -765,6 +1206,121 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/me":
             t = conn.execute("SELECT * FROM tenants WHERE id=?", (tid,)).fetchone()
             return self.send_json(200, {"user": {"id": user["id"], "name": user["name"], "email": user["email"], "role": user["role"]}, "tenant": dict(t)})
+        if path == "/api/security" and method == "GET":
+            config = get_config()
+            fresh = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+            remaining = conn.execute(
+                "SELECT COUNT(*) c FROM mfa_recovery_codes WHERE user_id=? AND used_at IS NULL",
+                (user["id"],)).fetchone()["c"]
+            return self.send_json(200, {
+                "mfa_enabled": bool(fresh["mfa_enabled_at"]),
+                "mfa_pending": bool(fresh["mfa_pending_secret_enc"]),
+                "recovery_codes_remaining": remaining,
+                "session_policy": {"ttl_hours": config.session_ttl_hours,
+                                   "idle_minutes": config.session_idle_minutes,
+                                   "max_per_user": config.session_max_per_user},
+                "password_reset_delivery": config.password_reset_delivery})
+        if path == "/api/security/mfa/setup" and method == "POST":
+            fresh = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+            ok, _ = verify_user_password(fresh, str(b.get("password", ""))[:1024])
+            if not ok:
+                return self.send_json(401, {"error": "invalid_credentials", "message_ar": "كلمة السر غير صحيحة"})
+            if fresh["mfa_enabled_at"]:
+                return self.send_json(409, {"error": "mfa_already_enabled", "message_ar": "التحقق الثنائي مفعّل أصلاً"})
+            secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+            conn.execute("UPDATE users SET mfa_pending_secret_enc=? WHERE id=?",
+                         (encrypt_secret(secret), user["id"]))
+            audit(conn, tid, user["email"], "auth.mfa_setup_started", "user", user["id"])
+            conn.commit()
+            label = url_quote(f"Agentra:{user['email']}")
+            return self.send_json(200, {
+                "secret": secret,
+                "otpauth_uri": f"otpauth://totp/{label}?secret={secret}&issuer=Agentra&digits=6&period=30",
+                "message_ar": "امسح الرمز بتطبيق المصادقة ثم أكّد برمز من التطبيق؛ السر يعرض مرة واحدة"})
+        if path == "/api/security/mfa/confirm" and method == "POST":
+            fresh = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+            if fresh["mfa_enabled_at"] or not fresh["mfa_pending_secret_enc"]:
+                return self.send_json(409, {"error": "mfa_setup_not_pending", "message_ar": "لا إعداد تحقق ثنائي معلّق"})
+            secret = decrypt_secret(fresh["mfa_pending_secret_enc"])
+            if not secret or not verify_totp(conn, fresh, b.get("code", ""), secret_b32=secret):
+                metric_inc("mfa_failure")
+                return self.send_json(401, {"error": "invalid_mfa_code", "message_ar": "رمز التحقق غير صحيح"})
+            conn.execute("UPDATE users SET mfa_secret_enc=mfa_pending_secret_enc, mfa_pending_secret_enc=NULL, mfa_enabled_at=? WHERE id=?",
+                         (iso(now()), user["id"]))
+            codes = issue_recovery_codes(conn, user["id"])
+            audit(conn, tid, user["email"], "auth.mfa_enabled", "user", user["id"])
+            conn.commit()
+            return self.send_json(200, {"ok": True, "recovery_codes": codes,
+                                        "message_ar": "فعّل التحقق الثنائي. احفظ رموز الاسترداد الآن؛ تعرض مرة واحدة وكل رمز لمرة واحدة"})
+        if path == "/api/security/mfa/disable" and method == "POST":
+            fresh = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+            ok, _ = verify_user_password(fresh, str(b.get("password", ""))[:1024])
+            if not ok or not fresh["mfa_enabled_at"] or not verify_second_factor(conn, fresh, b.get("code", "")):
+                metric_inc("mfa_failure")
+                return self.send_json(401, {"error": "invalid_credentials_or_code",
+                                            "message_ar": "كلمة السر أو رمز التحقق غير صحيح"})
+            conn.execute("UPDATE users SET mfa_secret_enc=NULL, mfa_pending_secret_enc=NULL, mfa_enabled_at=NULL, mfa_last_counter=-1 WHERE id=?",
+                         (user["id"],))
+            conn.execute("DELETE FROM mfa_recovery_codes WHERE user_id=?", (user["id"],))
+            conn.execute("DELETE FROM sessions WHERE user_id=? AND token!=?",
+                         (user["id"], getattr(self, "_session_digest", "")))
+            audit(conn, tid, user["email"], "auth.mfa_disabled", "user", user["id"])
+            conn.commit()
+            return self.send_json(200, {"ok": True, "message_ar": "عطّل التحقق الثنائي وأُلغيت الجلسات الأخرى"})
+        if path == "/api/security/mfa/recovery-codes" and method == "POST":
+            fresh = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+            ok, _ = verify_user_password(fresh, str(b.get("password", ""))[:1024])
+            if not ok or not fresh["mfa_enabled_at"] or not verify_second_factor(conn, fresh, b.get("code", "")):
+                metric_inc("mfa_failure")
+                return self.send_json(401, {"error": "invalid_credentials_or_code",
+                                            "message_ar": "كلمة السر أو رمز التحقق غير صحيح"})
+            codes = issue_recovery_codes(conn, user["id"])
+            audit(conn, tid, user["email"], "auth.mfa_recovery_codes_regenerated", "user", user["id"])
+            conn.commit()
+            return self.send_json(200, {"ok": True, "recovery_codes": codes,
+                                        "message_ar": "رموز استرداد جديدة؛ القديمة أُلغيت وتعرض هذه مرة واحدة"})
+        if path == "/api/security/password" and method == "POST":
+            fresh = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+            ok, _ = verify_user_password(fresh, str(b.get("current_password", ""))[:1024])
+            new_password = str(b.get("new_password", ""))[:1024]
+            if not ok:
+                return self.send_json(401, {"error": "invalid_credentials", "message_ar": "كلمة السر الحالية غير صحيحة"})
+            if not password_policy_ok(new_password):
+                return self.send_json(422, {"error": "weak_password",
+                                            "message_ar": "كلمة السر الجديدة 12+ حرفاً وبثلاث فئات على الأقل"})
+            salt, digest = hash_pw(new_password)
+            conn.execute("UPDATE users SET salt=?, pw_hash=?, pw_iterations=? WHERE id=?",
+                         (salt, digest, PW_ITERATIONS, user["id"]))
+            conn.execute("DELETE FROM sessions WHERE user_id=? AND token!=?",
+                         (user["id"], getattr(self, "_session_digest", "")))
+            audit(conn, tid, user["email"], "auth.password_changed", "user", user["id"])
+            conn.commit()
+            return self.send_json(200, {"ok": True, "message_ar": "غيّرت كلمة السر وأُلغيت الجلسات الأخرى"})
+        if path == "/api/security/sessions" and method == "GET":
+            config = get_config()
+            idle_cutoff = iso(now() - timedelta(minutes=config.session_idle_minutes))
+            out = []
+            for row in conn.execute(
+                    "SELECT session_id,created_at,last_seen_at,expires_at,auth_method FROM sessions "
+                    "WHERE user_id=? AND expires_at>? AND (last_seen_at IS NULL OR last_seen_at>?) ORDER BY created_at",
+                    (user["id"], iso(now()), idle_cutoff)):
+                item = dict(row)
+                item["current"] = item["session_id"] == getattr(self, "_session_id", None)
+                out.append(item)
+            return self.send_json(200, {"sessions": out,
+                                        "policy": {"ttl_hours": config.session_ttl_hours,
+                                                   "idle_minutes": config.session_idle_minutes,
+                                                   "max_per_user": config.session_max_per_user}})
+        if path == "/api/security/sessions/revoke" and method == "POST":
+            if b.get("others"):
+                cur = conn.execute("DELETE FROM sessions WHERE user_id=? AND token!=?",
+                                   (user["id"], getattr(self, "_session_digest", "")))
+            else:
+                cur = conn.execute("DELETE FROM sessions WHERE user_id=? AND session_id=?",
+                                   (user["id"], str(b.get("session_id", ""))[:128]))
+            audit(conn, tid, user["email"], "auth.session_revoked", "user", user["id"], f"count={cur.rowcount}")
+            conn.commit()
+            return self.send_json(200, {"ok": True, "revoked": cur.rowcount})
         if path == "/api/dashboard":
             def one(sql):
                 return conn.execute(sql, (tid,)).fetchone()["c"]
@@ -1379,7 +1935,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/kb/upload" and method == "POST":
             if not self.require(conn, {"owner", "branch_manager", "knowledge_editor"}):
                 return
-            import base64
             filename = str(b.get("filename", "")).strip()
             base = os.path.basename(filename)
             ext = os.path.splitext(base)[1].lower()
@@ -1584,8 +2139,9 @@ class Handler(BaseHTTPRequestHandler):
                            (tid, "سياسة الحجز والإلغاء", "يمكن تعديل أو إلغاء الحجز قبل الموعد بساعتين. الأسعار والمواعيد من الكتالوج المنظم فقط.", "branch"))
         index_kb_source(conn, tid, cur.lastrowid, "يمكن تعديل أو إلغاء الحجز قبل الموعد بساعتين. الأسعار والمواعيد من الكتالوج المنظم فقط.")
         ensure_subscription(conn, tid)
-        tok = secrets.token_urlsafe(32)
-        conn.execute("INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)", (session_digest(tok), uid, iso(now() + timedelta(hours=12))))
+        owner_row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        tok = create_session(conn, owner_row, "onboard", self.client_address[0],
+                             self.headers.get("User-Agent", ""))
         audit(conn, tid, email, "tenant.onboarded", "tenant", tid, slug)
         conn.commit()
         return self.send_json(201, {"token": tok, "tenant": {"id": tid, "slug": slug, "name": name},
