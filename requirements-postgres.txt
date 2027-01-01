@@ -1,0 +1,3 @@
+# Optional: only needed when DATABASE_URL points at PostgreSQL.
+# SQLite remains the zero-dependency default.
+psycopg[binary]>=3.2,<4
