@@ -277,3 +277,72 @@ def integrity_error_types():
     except Exception:
         pass
     return tuple(types)
+
+    
+
+
+def _cursor_execute(self, sql, params=()):
+    translated, wants_id = translate_sql(sql)
+    self._cursor.execute(translated, tuple(params))
+    self.lastrowid = None
+    if wants_id:
+        row = self._cursor.fetchone()
+        self.lastrowid = row[0] if row else None
+    self.rowcount = self._cursor.rowcount
+    return self
+
+
+def _cursor_executemany(self, sql, seq):
+    translated, _ = translate_sql(sql)
+    self._cursor.executemany(translated, [tuple(p) for p in seq])
+    self.rowcount = self._cursor.rowcount
+    return self
+
+
+def _cursor_executescript(self, script):
+    for statement in script.split(";"):
+        if statement.strip():
+            translated, _ = translate_sql(statement)
+            self._cursor.execute(translated)
+    return self
+
+
+def _cursor_close(self):
+    self._cursor.close()
+
+
+def _postgres_cursor(self):
+    return _Cursor(self._raw.cursor())
+
+
+# sqlite3 cursor API used by server.py (conn.cursor(), cur.execute(...)).
+_Cursor.execute = _cursor_execute
+_Cursor.executemany = _cursor_executemany
+_Cursor.executescript = _cursor_executescript
+_Cursor.close = _cursor_close
+PostgresConnection.cursor = _postgres_cursor
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
