@@ -41,3 +41,9 @@
 - سياسة جلسات: انتهاء مطلق وخمول وحد أقصى لكل مستخدم قابلة للضبط، قائمة جلسات وإلغاء ذاتي، وإلغاء عند تغيير كلمة السر/الدور/إعادة التعيين.
 - مراقبة: `/ready` بفحص قاعدة فعلي و503 عند الفشل، `/api/metrics` محمية برمز أو مالك/مدقق، وتنبيه webhook موقّع منقح مع تهدئة.
 - اختبار `tests/test_auth_monitoring.py` — **PASS 13/13** بمحاكاة webhook محلية؛ المجموع **67/67**. لا بريد أو تنبيه خارجي حقيقي اختُبر بعد؛ يلزم إعداد مزود فعلي واختبار staging.
+
+## تحديث PostgreSQL والنسخ الخارجي
+- طبقة psycopg اختيارية عند `DATABASE_URL` (`database.py` + `requirements-postgres.txt`)؛ SQLite افتراضي بلا تبعيات، و`/ready` يعلن `database_backend`.
+- `tools/postgres_migrate.py`: تطبيق مخطط runtime `003`، ترحيل حافظ للمعرفات مع رفض هدف غير فارغ، تحقق عدّ وبصمات SHA-256 وصفوف يتيمة.
+- `tools/external_backup.py`: نسخ مشفر من جهة العميل (scrypt + ChaCha20 + HMAC) إلى S3-compatible بتوقيع SigV4، إعداد من البيئة فقط.
+- اختبار `tests/test_postgres_backup.py` — **PASS 28/28** بمحاكاة فقط؛ المجموع **95/95**. لا PostgreSQL حي ولا bucket حقيقي اختُبر بعد.
