@@ -69,3 +69,5 @@
 - تدقيق أمني: `python3 tests/test_security_audit.py` — **PASS 8/8** (ملكية محادثة/عرض، تجزئة رموز، CSRF/Origin، logout، JSON مشوه، قنابل PDF/DOCX). المجموع الحالي **67/67**.
 
 - مصادقة ومراقبة: إعادة تعيين كلمة سر برمز أحادي الاستعمال منتهٍ ومجزأ دون كشف وجود الحساب (توصيل SMTP/webhook موقّع عند الإعداد)، MFA TOTP اختياري مع رموز استرداد مجزأة، سياسة جلسات (انتهاء/خمول/حد أقصى/إلغاء)، `GET /ready` بفحص قاعدة، `GET /api/metrics` محمية، وتنبيه webhook اختياري موقّع. اختبار `python3 tests/test_auth_monitoring.py` — **PASS 13/13**؛ المجموع **67/67**.
+
+- PostgreSQL/نسخ خارجي: طبقة psycopg اختيارية عند `DATABASE_URL` مع إبقاء SQLite افتراضياً، مخطط runtime متوافق `003`، أداة ترحيل/تحقق عدّ وبصمات وصفوف يتيمة، ونسخ مشفر (scrypt+ChaCha20+HMAC) إلى S3-compatible بتوقيع SigV4. اختبار `tests/test_postgres_backup.py` — **PASS 28/28** بمحاكاة psycopg وmock S3 محلي؛ المجموع **95/95**. لا تنفيذ على PostgreSQL حي ولا bucket حقيقي بعد؛ يلزم staging واستعادة مجدولة.

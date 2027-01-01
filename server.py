@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agentra core — Python stdlib + SQLite, env-configured integration adapters.
+"""Agentra core — Python stdlib + SQLite (optional PostgreSQL via DATABASE_URL).
 
 Deterministic rule-based sales/booking agent (temporary stand-in for an AI
 provider). Proposal and execution are separated: the agent only proposes;
@@ -9,6 +9,8 @@ before any state-changing execution.
 import base64, hashlib, hmac, json, logging, os, re, secrets, sqlite3, sys, threading, time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+from database import (DatabaseConfigError, connect_database, integrity_error_types,
+                      is_postgres_url, postgres_schema, validate_database_url)
 from providers import get_provider
 from integrations import WhatsAppCloudAdapter, PaymentAdapter, extract_docx, extract_pdf, embed_text, semantic_score, signed_webhook_post, send_smtp_email
 from datetime import datetime, timedelta, timezone
@@ -28,9 +30,10 @@ class RuntimeConfig:
     simulators_enabled: bool
     public_onboard_enabled: bool
     db_path: str
-    host: str
-    port: int
-    session_secret: str = field(repr=False)
+    database_url: str = field(default="", repr=False)
+    host: str = "0.0.0.0"
+    port: int = 8765
+    session_secret: str = field(default="", repr=False)
     initial_tenant_name: str = ""
     initial_tenant_slug: str = ""
     initial_owner_name: str = ""
@@ -62,6 +65,10 @@ class RuntimeConfig:
         if self.password_reset_webhook_url:
             return "webhook"
         return "none"
+
+    @property
+    def database_backend(self):
+        return "postgresql" if is_postgres_url(self.database_url) else "sqlite"
 
     @property
     def production(self):
@@ -130,9 +137,14 @@ def load_config(env=None):
         if value and not (value.startswith("https://") or value.startswith("http://127.0.0.1") or value.startswith("http://localhost")):
             errors.append(f"{name} must use https (http allowed only for localhost tests)")
     db_path = env.get("AGENTRA_DB", "").strip() or os.path.join(BASE, "agentra.db")
-    if production:
+    try:
+        database_url = validate_database_url(env.get("DATABASE_URL", ""))
+    except DatabaseConfigError as exc:
+        errors.append(str(exc))
+        database_url = ""
+    if production and not database_url:
         if not env.get("AGENTRA_DB", "").strip():
-            errors.append("AGENTRA_DB is required in production")
+            errors.append("AGENTRA_DB is required in production when DATABASE_URL is unset")
         elif not os.path.isabs(db_path):
             errors.append("AGENTRA_DB must be an absolute path in production")
         elif not os.path.isdir(os.path.dirname(db_path) or "."):
@@ -213,7 +225,7 @@ def load_config(env=None):
         raise ConfigError("Unsafe Agentra configuration: " + "; ".join(errors))
     return RuntimeConfig(
         environment=environment, demo_mode=demo_mode, simulators_enabled=simulators,
-        public_onboard_enabled=public_onboard, db_path=db_path,
+        public_onboard_enabled=public_onboard, db_path=db_path, database_url=database_url,
         host=env.get("HOST", "0.0.0.0"), port=port, session_secret=session_secret,
         initial_branch_name=env.get("AGENTRA_INITIAL_BRANCH_NAME", "الفرع الرئيسي").strip() or "الفرع الرئيسي",
         initial_timezone=timezone_name,
@@ -231,7 +243,7 @@ def load_config(env=None):
 _CONFIG_CACHE = {}
 def get_config():
     keys = ("AGENTRA_ENV", "AGENTRA_DEMO_MODE", "AGENTRA_ENABLE_SIMULATORS", "AGENTRA_ALLOW_PUBLIC_ONBOARD",
-            "AGENTRA_RATE_LIMIT", "AGENTRA_AI_PROVIDER", "AGENTRA_DB", "SESSION_SECRET", "PORT", "HOST",
+            "AGENTRA_RATE_LIMIT", "AGENTRA_AI_PROVIDER", "AGENTRA_DB", "DATABASE_URL", "SESSION_SECRET", "PORT", "HOST",
             "AGENTRA_INITIAL_TENANT_NAME", "AGENTRA_INITIAL_TENANT_SLUG", "AGENTRA_INITIAL_OWNER_NAME",
             "AGENTRA_INITIAL_OWNER_EMAIL", "AGENTRA_INITIAL_OWNER_PASSWORD", "AGENTRA_INITIAL_BRANCH_NAME",
             "AGENTRA_INITIAL_TIMEZONE", "AGENTRA_INITIAL_RESOURCE_NAME", "AGENTRA_AI_API_KEY", "OPENAI_API_KEY",
@@ -377,10 +389,8 @@ CREATE TABLE IF NOT EXISTS payment_events(id INTEGER PRIMARY KEY, tenant_id INTE
 """
 
 def db():
-    conn = sqlite3.connect(get_config().db_path)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+    config = get_config()
+    return connect_database(config.db_path, config.database_url)
 
 def audit(conn, tenant_id, actor, action, entity, entity_id, detail=""):
     conn.execute("INSERT INTO audit_log(tenant_id,actor,action,entity,entity_id,detail,created_at) VALUES(?,?,?,?,?,?,?)",
@@ -721,7 +731,7 @@ def index_kb_source(conn, tid, source_id, content):
 def init_db():
     config = get_config()
     conn = db()
-    conn.executescript(SCHEMA)
+    conn.executescript(postgres_schema(SCHEMA) if config.database_backend == "postgresql" else SCHEMA)
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)")]
     if "pw_iterations" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN pw_iterations INTEGER DEFAULT 60000")
@@ -1003,7 +1013,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200 if ready else 503, {
                 "status": "ready" if ready else "not_ready", "service": "agentra-mvp",
                 "environment": config.environment, "demo_mode": config.demo_mode,
-                "checks": checks,
+                "checks": checks, "database_backend": config.database_backend,
                 "password_reset_delivery": config.password_reset_delivery,
                 "alert_webhook_configured": bool(config.alert_webhook_url),
                 "uptime_seconds": round(time.time() - METRICS["started_at"], 1)})
@@ -2464,7 +2474,7 @@ class Handler(BaseHTTPRequestHandler):
                          (tid, quote["customer_id"], "تذكير داخلي قبل الموعد", iso(start - timedelta(hours=2))))
             audit(conn, tid, "customer", "booking.confirmed", "booking", cur.lastrowid, f"quote v{quote['version']}")
             conn.commit()
-        except sqlite3.IntegrityError:
+        except integrity_error_types():
             conn.rollback()
             existing = conn.execute("SELECT * FROM bookings WHERE tenant_id=? AND quote_id=? AND quote_version=?",
                                     (tid, quote["id"], quote["version"])).fetchone()
